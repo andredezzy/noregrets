@@ -289,6 +289,7 @@ mod tests {
                 unseen_flop_resolve: false,
                 model_p: None,
                 menu: None,
+                final_iteration: false,
             },
             alpha: 0.5,
             seed: 42,
