@@ -374,6 +374,20 @@ pub struct Abstraction {
     river_boards: Arc<DashMap<u64, Arc<Vec<u16>>, ahash::RandomState>>,
     /// Previous-round context, required when `centroids.is_strategic()`.
     strat: Option<Arc<StratCtx>>,
+    /// How many entries each memo holds before it starts over (`with_memo_bound`). None keeps
+    /// every river table and stops the exact and canonical memos at `cfg.cache_cap`.
+    memo_bound: Option<MemoBound>,
+}
+
+/// The most entries each bucket memo of an [`Abstraction`] holds, for a process that buckets new
+/// boards for as long as it runs: a memo that reaches its bound starts over empty. Buckets are a
+/// function of their cards alone, so one forgotten is recomputed as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoBound {
+    /// Flop and turn buckets, in the exact memo and in the suit-canonical one each.
+    pub buckets: usize,
+    /// River boards, each a table of every hole combo's bucket.
+    pub river_boards: usize,
 }
 
 impl Abstraction {
@@ -391,7 +405,19 @@ impl Abstraction {
             canon: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             river_boards: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             strat: None,
+            memo_bound: None,
         }
+    }
+
+    /// This abstraction with its memos held to `bound` (see [`MemoBound`]).
+    pub fn with_memo_bound(mut self, bound: MemoBound) -> Self {
+        self.memo_bound = Some(bound);
+        self
+    }
+
+    /// The bound its memos are held to; None for none.
+    pub fn memo_bound(&self) -> Option<MemoBound> {
+        self.memo_bound
     }
 
     /// This abstraction's buckets under another bet menu, sharing its
@@ -407,6 +433,7 @@ impl Abstraction {
             canon: self.canon.clone(),
             river_boards: self.river_boards.clone(),
             strat: self.strat.clone(),
+            memo_bound: self.memo_bound,
         }
     }
 
@@ -638,9 +665,7 @@ impl Abstraction {
         let ckey = canonical_cards_key(hole, board);
         if let Some(b) = self.canon.get(&ckey) {
             let b = *b;
-            if self.cache.len() < self.cfg.cache_cap {
-                self.cache.insert(key, b);
-            }
+            self.remember(&self.cache, key, b);
             return b;
         }
         let nb = self.cfg.postflop_buckets;
@@ -689,13 +714,26 @@ impl Abstraction {
                 ((eq * nb as f64) as u16).min(nb - 1)
             }
         };
-        if self.cache.len() < self.cfg.cache_cap {
-            self.cache.insert(key, b);
-        }
-        if self.canon.len() < self.cfg.cache_cap {
-            self.canon.insert(ckey, b);
-        }
+        self.remember(&self.cache, key, b);
+        self.remember(&self.canon, ckey, b);
         b
+    }
+
+    /// Keeps `b` as `key`'s bucket in `memo`: up to `cfg.cache_cap` entries, or, under a memo
+    /// bound, starting the memo over once it holds the bound.
+    fn remember(&self, memo: &DashMap<u64, u16, ahash::RandomState>, key: u64, b: u16) {
+        match self.memo_bound {
+            Some(bound) => {
+                if memo.len() >= bound.buckets {
+                    memo.clear();
+                }
+                memo.insert(key, b);
+            }
+            None if memo.len() < self.cfg.cache_cap => {
+                memo.insert(key, b);
+            }
+            None => {}
+        }
     }
 
     /// Exact river bucket via a per-board table: suit-canonicalize the
@@ -730,16 +768,23 @@ impl Abstraction {
                 let (bkey, perm) = canonical_board(board);
                 let table = match self.river_boards.get(&bkey) {
                     Some(t) => t.clone(),
-                    None => self
-                        .river_boards
-                        .entry(bkey)
-                        .or_insert_with(|| {
-                            std::sync::Arc::new(build_river_table(
-                                &apply_perm(board, &perm),
-                                self.cfg.postflop_buckets,
-                            ))
-                        })
-                        .clone(),
+                    None => {
+                        let full = self
+                            .memo_bound
+                            .is_some_and(|bound| self.river_boards.len() >= bound.river_boards);
+                        if full {
+                            self.river_boards.clear();
+                        }
+                        self.river_boards
+                            .entry(bkey)
+                            .or_insert_with(|| {
+                                std::sync::Arc::new(build_river_table(
+                                    &apply_perm(board, &perm),
+                                    self.cfg.postflop_buckets,
+                                ))
+                            })
+                            .clone()
+                    }
                 };
                 LAST.with(|l| *l.borrow_mut() = Some((b5, nb, perm, table.clone())));
                 (perm, table)
@@ -1346,6 +1391,40 @@ mod tests {
 
     fn six_with(stacks: [u32; 6]) -> Hand {
         Hand::new_with_stacks(&HandConfig::default(), 0, fresh_deck(), &stacks)
+    }
+
+    /// A memo bound holds every memo to it, and a bucket forgotten when a memo starts over comes
+    /// back as it was: the bounded abstraction buckets every card set as an unbounded one does.
+    #[test]
+    fn a_bounded_memo_never_passes_its_bound_and_buckets_as_an_unbounded_one() {
+        let cfg = AbsConfig {
+            postflop_buckets: 6,
+            equity_rollouts: 20,
+            ..AbsConfig::default()
+        };
+        let free = Abstraction::new(cfg.clone());
+        let bound = MemoBound {
+            buckets: 40,
+            river_boards: 3,
+        };
+        let bounded = Abstraction::new(cfg).with_memo_bound(bound);
+        assert_eq!(bounded.with_menu(MenuShape::PluribusOverbet).memo_bound(), Some(bound));
+        let mut rng = SmallRng::seed_from_u64(9);
+        let spots: Vec<([Card; 2], Vec<Card>)> = (0..400)
+            .map(|i| {
+                let mut deck = fresh_deck();
+                deck.shuffle(&mut rng);
+                ([deck[0], deck[1]], deck[2..5 + i % 3].to_vec())
+            })
+            .collect();
+        let unbounded: Vec<u16> = spots.iter().map(|(hole, board)| free.bucket(*hole, board, &mut rng)).collect();
+        assert!(free.cache_len() > 4 * bound.buckets && free.river_tables_len() > 4 * bound.river_boards);
+        for ((hole, board), &b) in spots.iter().zip(&unbounded) {
+            assert_eq!(bounded.bucket(*hole, board, &mut rng), b, "{hole:?} on {board:?}");
+            assert!(bounded.cache_len() <= bound.buckets && bounded.canon_len() <= bound.buckets);
+            assert!(bounded.river_tables_len() <= bound.river_boards);
+        }
+        assert!(bounded.river_tables_len() > 0 && bounded.cache_len() > 0);
     }
 
     #[test]
