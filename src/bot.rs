@@ -154,6 +154,10 @@ pub struct SearchParams {
     /// in CFR's weighted average strategy" (Brown & Sandholm 2019, supplement). The average stays the fallback when
     /// no root regret is positive. Off = the average.
     pub final_iteration: bool,
+    /// Keep the MCCFR resolve's negative regrets (linear CFR, as Pluribus searched) instead of flooring them at zero
+    /// (CFR+). Floored, an action that loses in almost every sample regains a share from each sample that favours it:
+    /// a shove into several opponents revives whenever all of them fold in a sampled deal. Off = CFR+.
+    pub negative_regrets: bool,
 }
 
 /// Which part of the search routing produced a distribution.
@@ -208,6 +212,7 @@ impl Default for SearchParams {
             model_p: None,
             menu: None,
             final_iteration: false,
+            negative_regrets: false,
         }
     }
 }
@@ -790,7 +795,7 @@ pub fn resolve_subgame(
     let budget = Budget::new(params.time_ms, params.max_ms, params.max_iters);
     let t = Trainer::new(abs, train_cfg.clone())
         .with_leaf(leaf)
-        .with_plus(true)
+        .with_plus(!params.negative_regrets)
         .with_qre(params.qre_lambda)
         .with_spine(spine)
         .with_rnr(rnr);
@@ -990,6 +995,7 @@ mod tests {
                 model_p: None,
                 menu: None,
                 final_iteration: false,
+                negative_regrets: false,
             },
             None,
             None,
@@ -1396,6 +1402,7 @@ mod tests {
                 model_p: None,
                 menu: None,
                 final_iteration: false,
+                negative_regrets: false,
             },
             &train_cfg,
             Some(&tracker),
@@ -1478,6 +1485,7 @@ mod tests {
                     model_p: None,
                     menu: None,
                     final_iteration: false,
+                    negative_regrets: false,
                 },
                 &train_cfg,
                 Some(&tracker),
@@ -1551,6 +1559,7 @@ mod tests {
             model_p: None,
             menu: None,
             final_iteration: false,
+            negative_regrets: false,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         for _ in 0..4 {
@@ -1689,6 +1698,7 @@ mod tests {
             model_p: None,
             menu: None,
             final_iteration: false,
+            negative_regrets: false,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         table.apply_abs(AbsAction::CheckCall, &abs);
@@ -1804,6 +1814,7 @@ mod tests {
             model_p: None,
             menu: None,
             final_iteration: false,
+            negative_regrets: false,
         };
         // EV of calling 800 real: .42(+900) - .58(900) = -144 < fold -100.
         let mut rng = SmallRng::seed_from_u64(9);
@@ -1898,6 +1909,7 @@ mod tests {
                 model_p: None,
                 menu: None,
                 final_iteration: false,
+                negative_regrets: false,
             },
             Some(&tracker),
             Some(LeafCfg {

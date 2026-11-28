@@ -290,6 +290,7 @@ mod tests {
                 model_p: None,
                 menu: None,
                 final_iteration: false,
+                negative_regrets: false,
             },
             alpha: 0.5,
             seed: 42,

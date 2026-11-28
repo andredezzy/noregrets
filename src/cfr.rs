@@ -2188,6 +2188,18 @@ mod tests {
         });
     }
 
+
+    /// Linear CFR, as Pluribus searched: without CFR+'s floor at zero, an action that loses keeps its negative regret.
+    #[test]
+    fn a_subgame_solver_without_cfr_plus_keeps_negative_regrets() {
+        let t = push_fold_trainer().with_plus(false);
+        let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
+        t.run_subgame(&h, &[], Budget::new(5_000, None, 2_000), &SEARCHES, None);
+        let mut negative = 0;
+        t.nodes.for_each(|_, regret, _| negative += regret.iter().filter(|&&r| r < 0.0).count());
+        assert!(negative > 0, "some regret went negative and stayed there");
+    }
+
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
     }
