@@ -329,29 +329,46 @@ const BIAS_MULT: f64 = 5.0;
 /// Re-randomizes hidden cards at a subgame root before each traversal.
 pub type RootSampler<'a> = dyn Fn(&mut Hand, &mut SmallRng) + Sync + 'a;
 
-/// The wall time the subgame searches of one process share: over every interval in which `n` of
-/// them run, each accrues `1/n` of it. A search's share is the time it would have had the machine
-/// to itself, so its budget buys the same traversals however many searches run beside it.
-pub struct ShareClock(std::sync::Mutex<ShareState>);
+/// The wall time the subgame searches of one process share, and the slots they run in. With no limit,
+/// over every interval in which `n` searches run each accrues `1/n` of it: a search's share is the time it
+/// would have had the machine to itself. With `k` slots, at most `k` run at once and the others wait for one
+/// in the order they asked; a running search accrues the wall time itself, or `k/n` of it while `n > k` run
+/// (a search that waited as long as its budget allows runs beside the `k`). Either way its budget buys the
+/// same traversals however many searches the server holds.
+pub struct ShareClock(std::sync::Mutex<ShareState>, std::sync::Condvar);
 
 /// The process's subgame searches, on one clock.
 pub static SEARCHES: ShareClock = ShareClock::new();
 
-/// A [`ShareClock`]'s count of the searches running and the share each has accrued since it began.
-#[derive(Clone, Copy, Debug, Default)]
+/// The least a search runs once it has its slot, however long it waited: a wait shortens a search, never
+/// refuses it.
+const MIN_RUN: Duration = Duration::from_secs(1);
+
+/// A [`ShareClock`]'s searches: those running, those waiting for a slot, and the share each running one has
+/// accrued since it began.
+#[derive(Debug, Default)]
 struct ShareState {
     running: u32,
-    /// The sum, over the clock's life, of each interval divided by the searches running in it.
+    /// The searches that may run at once; none is no limit.
+    slots: Option<std::num::NonZeroU32>,
+    /// The tickets of the searches waiting for a slot, the first to ask first.
+    waiting: std::collections::VecDeque<u64>,
+    next_ticket: u64,
+    /// The sum, over the clock's life, of each interval at the pace of the searches running in it.
     accrued: Duration,
     /// When `accrued` was last brought up to date; none before the first search.
     since: Option<Instant>,
 }
 
 impl ShareState {
+    fn pace(&self) -> Pace {
+        Pace { running: self.running, per: self.slots.map_or(1, std::num::NonZeroU32::get) }
+    }
+
     /// `accrued` as of `now`, with the searches running unchanged since `since`.
     fn at(&self, now: Instant) -> Duration {
         match self.since {
-            Some(since) if self.running > 0 => self.accrued + now.saturating_duration_since(since) / self.running,
+            Some(since) if self.running > 0 => self.accrued + self.pace().share_of(now.saturating_duration_since(since)),
             _ => self.accrued,
         }
     }
@@ -362,23 +379,82 @@ impl ShareState {
         self.since = Some(self.since.map_or(now, |since| since.max(now)));
         self.running = self.running.saturating_add_signed(delta);
     }
+
+    fn free_slot_for(&self, ticket: u64) -> bool {
+        self.waiting.front() == Some(&ticket) && self.slots.is_none_or(|k| self.running < k.get())
+    }
+}
+
+/// How fast a running search's share accrues: of `running` searches, `per` at the wall's own pace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pace {
+    pub running: u32,
+    pub per: u32,
+}
+
+impl Pace {
+    /// The share a running search accrues over `wall`.
+    pub fn share_of(&self, wall: Duration) -> Duration {
+        if self.running > self.per { wall * self.per / self.running } else { wall }
+    }
+
+    /// The wall time a running search takes to accrue `share`.
+    pub fn wall_for(&self, share: Duration) -> Duration {
+        if self.running > self.per {
+            share.checked_mul(self.running).map_or(Duration::MAX, |d| d / self.per)
+        } else {
+            share
+        }
+    }
 }
 
 impl ShareClock {
     pub const fn new() -> Self {
-        ShareClock(std::sync::Mutex::new(ShareState { running: 0, accrued: Duration::ZERO, since: None }))
+        ShareClock(
+            std::sync::Mutex::new(ShareState {
+                running: 0,
+                slots: None,
+                waiting: std::collections::VecDeque::new(),
+                next_ticket: 0,
+                accrued: Duration::ZERO,
+                since: None,
+            }),
+            std::sync::Condvar::new(),
+        )
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, ShareState> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Counts a search from now until the returned guard drops.
-    pub fn enter(&self) -> SharedSearch<'_> {
+    /// Lets at most `slots` searches run at once from now on; none lifts the limit.
+    pub fn limit(&self, slots: Option<std::num::NonZeroU32>) {
         let mut state = self.state();
-        let start = Instant::now();
-        state.count(start, 1);
-        SharedSearch { clock: self, start, mark: state.accrued }
+        state.count(Instant::now(), 0);
+        state.slots = slots;
+        self.1.notify_all();
+    }
+
+    /// Counts a search until the returned guard drops, from the moment it has a slot: when one is free and
+    /// every search that asked before it has one, or, once its wait reaches `budget.latest_start()`, at once
+    /// beside the searches running, so it still runs.
+    pub fn enter(&self, budget: &Budget) -> SharedSearch<'_> {
+        // WARNING: the wait blocks the calling thread: a search entered from a worker of the pool its traversals and the others' run on can be taken up by a worker of a running search's batch, which then cannot end before the wait's latest start.
+        let mut state = self.state();
+        let arrived = Instant::now();
+        let latest = arrived + budget.latest_start();
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        state.waiting.push_back(ticket);
+        let mut now = arrived;
+        while !state.free_slot_for(ticket) && now < latest {
+            state = self.1.wait_timeout(state, latest - now).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            now = Instant::now();
+        }
+        state.waiting.retain(|&t| t != ticket);
+        state.count(now, 1);
+        self.1.notify_all();
+        SharedSearch { clock: self, arrived, start: now, mark: state.accrued }
     }
 }
 
@@ -391,19 +467,30 @@ impl Default for ShareClock {
 /// One search counted on a [`ShareClock`], from [`ShareClock::enter`] until it drops.
 pub struct SharedSearch<'c> {
     clock: &'c ShareClock,
+    /// When it asked for a slot.
+    arrived: Instant,
+    /// When it had one.
     start: Instant,
     /// The clock's accrued share when the search began.
     mark: Duration,
 }
 
 impl SharedSearch<'_> {
-    /// The search's wall time and its share of it, and the searches running (this one among them), read at
-    /// one instant.
-    pub fn elapsed(&self) -> (Spent, u32) {
+    /// What the search has spent and the pace its share accrues at now, read at one instant.
+    pub fn elapsed(&self) -> (Spent, Pace) {
         let state = self.clock.state();
         let now = Instant::now();
-        let spent = Spent { wall: now.saturating_duration_since(self.start), share: state.at(now).saturating_sub(self.mark) };
-        (spent, state.running)
+        let spent = Spent {
+            wall: now.saturating_duration_since(self.arrived),
+            waited: self.waited(),
+            share: state.at(now).saturating_sub(self.mark),
+        };
+        (spent, state.pace())
+    }
+
+    /// How long it waited for a slot.
+    pub fn waited(&self) -> Duration {
+        self.start.saturating_duration_since(self.arrived)
     }
 }
 
@@ -411,23 +498,30 @@ impl Drop for SharedSearch<'_> {
     fn drop(&mut self) {
         let mut state = self.clock.state();
         state.count(Instant::now(), -1);
+        self.clock.1.notify_all();
     }
 }
 
-/// What a search has spent: its wall time and its share of it (never more than the wall time).
+/// What a search has spent: its wall time since it asked for a slot, the part of it spent waiting for one,
+/// and its share of the rest (never more than the rest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spent {
     pub wall: Duration,
+    pub waited: Duration,
     pub share: Duration,
 }
 
-/// What a subgame search may spend. It stops at whichever of the three it reaches first.
+/// What a subgame search may spend. It stops at its share, at its wall cap once it has run `min_run`, or at
+/// its traversals, whichever comes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// Its share of the wall time on the [`ShareClock`]: alone, the wall time itself.
     pub share: Duration,
-    /// The wall time it never passes, however many searches share the machine.
+    /// The wall time it never passes, counted from when it asks for a slot, unless a wait left it less than
+    /// `min_run`.
     pub wall: Duration,
+    /// The least it runs once it has a slot.
+    pub min_run: Duration,
     /// The most traversals.
     pub iters: u64,
 }
@@ -437,24 +531,27 @@ impl Budget {
     /// a share never outruns the wall time it accrues in, so every search then stops at `share_ms` of wall
     /// time, alone or beside others, as before the share clock.
     pub fn new(share_ms: u64, wall_ms: Option<u64>, iters: u64) -> Self {
-        Budget {
-            share: Duration::from_millis(share_ms),
-            wall: Duration::from_millis(wall_ms.unwrap_or(share_ms)),
-            iters,
-        }
+        let wall = Duration::from_millis(wall_ms.unwrap_or(share_ms));
+        Budget { share: Duration::from_millis(share_ms), wall, min_run: MIN_RUN.min(wall), iters }
+    }
+
+    /// The longest a search waits for a slot: past it, it runs beside the searches running, `min_run` before its
+    /// cap.
+    pub fn latest_start(&self) -> Duration {
+        self.wall.saturating_sub(self.min_run)
     }
 
     pub fn spent(&self, spent: Spent) -> bool {
-        spent.wall >= self.wall || spent.share >= self.share
+        spent.share >= self.share || (spent.wall >= self.wall && spent.wall.saturating_sub(spent.waited) >= self.min_run)
     }
 
-    /// The wall time at which a search that has spent `spent`, with `running` searches on its clock, reaches
-    /// its share if they stay running, or its cap first. A traversal reads its clock against this, with no lock;
-    /// a search that starts or ends beside it moves it only at the next batch. With no cap of its own it is the
+    /// The wall time, since the search asked for a slot, at which a search that has spent `spent` reaches its
+    /// share at `pace`, or its cap first. A traversal reads its clock against this, with no lock; a search that
+    /// starts or ends beside it moves it only at the next batch. With no wait and no cap of its own it is the
     /// share itself: a share never outruns the wall time it accrues in.
-    pub fn stop_after(&self, spent: Spent, running: u32) -> Duration {
-        let to_share = self.share.saturating_sub(spent.share).checked_mul(running.max(1)).unwrap_or(Duration::MAX);
-        self.wall.min(spent.wall.saturating_add(to_share))
+    pub fn stop_after(&self, spent: Spent, pace: Pace) -> Duration {
+        let cap = self.wall.max(spent.waited.saturating_add(self.min_run));
+        cap.min(spent.wall.saturating_add(pace.wall_for(self.share.saturating_sub(spent.share))))
     }
 }
 
@@ -755,7 +852,8 @@ impl Trainer {
     }
 
     /// Train a subgame rooted at `root` until `budget` is spent, counted on
-    /// `clock` from start to end beside the other searches it runs with.
+    /// `clock` from start to end beside the other searches it runs with, once
+    /// it has one of the clock's slots; returns how long it waited for one.
     /// Hidden cards are resampled every traversal — uniformly by default, or
     /// by `sampler` (range-weighted sampling from a RangeTracker) — so the
     /// solver learns strategies for every bucket; callers query the bucket
@@ -767,16 +865,16 @@ impl Trainer {
         budget: Budget,
         clock: &ShareClock,
         sampler: Option<&RootSampler<'_>>,
-    ) {
-        let search = clock.enter();
+    ) -> Duration {
+        let search = clock.enter(&budget);
         let n = root.num_players();
         let hero = self.spine.as_ref().map_or(root.to_act(), |s| s.hero);
         while self.iterations() < budget.iters {
-            let (spent, running) = search.elapsed();
+            let (spent, pace) = search.elapsed();
             if budget.spent(spent) {
                 break;
             }
-            let stop = search.start + budget.stop_after(spent, running);
+            let stop = search.arrived + budget.stop_after(spent, pace);
             let t0 = self.iters_done.load(Ordering::Relaxed);
             let batch = 1024.min(budget.iters - t0);
             let ran = AtomicU64::new(0);
@@ -807,6 +905,7 @@ impl Trainer {
             });
             self.iters_done.fetch_add(ran.into_inner(), Ordering::Relaxed);
         }
+        search.waited()
     }
 
     /// One external-sampling traversal. Returns utility (chips) for `traverser`.
@@ -2119,10 +2218,10 @@ mod tests {
                 now += Duration::from_micros(rng.random_range(0..400_000));
                 let delta = if clock.running > 1 && rng.random::<bool>() { -1 } else { 1 };
                 clock.count(now, delta);
-                let spent = Spent { wall: now - t0, share: clock.at(now) - mark };
+                let spent = Spent { wall: now - t0, waited: Duration::ZERO, share: clock.at(now) - mark };
                 assert!(spent.share <= spent.wall, "{spent:?}");
                 assert_eq!(budget.spent(spent), spent.wall >= ms(5_000), "{spent:?}");
-                assert_eq!(budget.stop_after(spent, clock.running), ms(5_000), "{spent:?} beside {}", clock.running);
+                assert_eq!(budget.stop_after(spent, clock.pace()), ms(5_000), "{spent:?} beside {}", clock.running);
             }
         }
     }
@@ -2130,11 +2229,39 @@ mod tests {
     #[test]
     fn a_traversal_stops_where_the_share_would_reach_its_budget_with_the_searches_running_as_they_are_or_at_the_cap() {
         let budget = Budget::new(5_000, Some(10_000), u64::MAX);
-        let spent = Spent { wall: ms(2_000), share: ms(1_000) };
-        assert_eq!(budget.stop_after(spent, 1), ms(6_000));
-        assert_eq!(budget.stop_after(spent, 2), ms(10_000));
-        assert_eq!(budget.stop_after(spent, 3), ms(10_000), "the cap");
-        assert_eq!(Budget::new(5_000, Some(20_000), u64::MAX).stop_after(spent, 3), ms(14_000));
+        let spent = Spent { wall: ms(2_000), waited: Duration::ZERO, share: ms(1_000) };
+        let beside = |running| Pace { running, per: 1 };
+        assert_eq!(budget.stop_after(spent, beside(1)), ms(6_000));
+        assert_eq!(budget.stop_after(spent, beside(2)), ms(10_000));
+        assert_eq!(budget.stop_after(spent, beside(3)), ms(10_000), "the cap");
+        assert_eq!(Budget::new(5_000, Some(20_000), u64::MAX).stop_after(spent, beside(3)), ms(14_000));
+        assert_eq!(budget.stop_after(spent, Pace { running: 3, per: 2 }), ms(8_000), "4 s of share at 2 of 3");
+    }
+
+    #[test]
+    fn with_k_slots_a_running_search_accrues_the_wall_time_itself_and_k_of_n_of_it_while_n_over_k_run() {
+        let t0 = Instant::now();
+        let mut clock = ShareState { slots: std::num::NonZeroU32::new(2), ..ShareState::default() };
+        clock.count(t0, 1);
+        let a = clock.accrued;
+        clock.count(t0, 1);
+        assert_eq!(clock.at(t0 + ms(1_000)) - a, ms(1_000), "two in two slots");
+        clock.count(t0 + ms(1_000), 1);
+        assert_eq!(clock.at(t0 + ms(4_000)) - a, ms(1_000) + ms(3_000) * 2 / 3, "a third let in beside them");
+    }
+
+    /// A wait shortens a search, never refuses it: it runs at least `min_run` once it has a slot, past its cap
+    /// if the wait left less.
+    #[test]
+    fn a_search_whose_wait_left_less_than_its_minimum_run_still_runs_it_past_the_cap() {
+        let budget = Budget::new(5_000, Some(9_000), u64::MAX);
+        assert_eq!((budget.min_run, budget.latest_start()), (ms(1_000), ms(8_000)));
+        let late = |wall| Spent { wall, waited: ms(8_500), share: wall - ms(8_500) };
+        assert!(!budget.spent(late(ms(9_000))));
+        assert!(budget.spent(late(ms(9_500))));
+        assert_eq!(budget.stop_after(late(ms(8_600)), Pace { running: 2, per: 2 }), ms(9_500));
+        assert!(budget.spent(Spent { wall: ms(9_000), waited: ms(3_000), share: ms(4_000) }), "a wait that left 6 s");
+        assert_eq!(Budget::new(300, None, 1).min_run, ms(300), "never more than the cap");
     }
 
     /// `k` searches of `budget` started together on a simulated machine that runs `rate` traversals a ms,
@@ -2156,7 +2283,7 @@ mod tests {
             now += ms(1);
             for (run, &mark) in runs.iter_mut().zip(&marks).filter(|(r, _)| r.1.is_none()) {
                 run.0 += rate / running as f64;
-                let spent = Spent { wall: now - t0, share: clock.at(now) - mark };
+                let spent = Spent { wall: now - t0, waited: Duration::ZERO, share: clock.at(now) - mark };
                 if budget.spent(spent) {
                     clock.count(now, -1);
                     run.1 = Some(spent.wall);
@@ -2183,10 +2310,11 @@ mod tests {
         }
     }
 
-    /// `k` searches of `budget` on a clock and a thread pool of their own, started together from `k` threads
-    /// as the server's requests start them: each one's wall time. On the global pool a batch would wait behind
-    /// other tests' work.
-    fn searches_together(k: usize, budget: Budget) -> Vec<Duration> {
+    /// `k` searches of `budget` on a clock of `slots`, each on a thread pool of its own, started together from `k`
+    /// threads as the server's requests start them: each one's wall time and wait, shortest first. On the global
+    /// pool a batch would wait behind other tests' work, and on one pool shared by the searches a worker in one
+    /// search's batch could take up another's wait.
+    fn searches_together(k: usize, budget: Budget, slots: Option<u32>) -> Vec<(Duration, Duration)> {
         let abs = Arc::new(Abstraction::new(AbsConfig {
             postflop_buckets: 2,
             equity_rollouts: 1,
@@ -2201,7 +2329,7 @@ mod tests {
             ..TrainConfig::default()
         };
         let clock = ShareClock::new();
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(k + 2).build().expect("a thread pool");
+        clock.limit(slots.and_then(std::num::NonZeroU32::new));
         let root = Hand::new(&cfg.hand, 0, fresh_deck());
         let ready = std::sync::Barrier::new(k);
         std::thread::scope(|s| {
@@ -2209,14 +2337,17 @@ mod tests {
                 .map(|_| {
                     s.spawn(|| {
                         let t = Trainer::new(abs.clone(), cfg.clone()).with_plus(true);
+                        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a thread pool");
                         ready.wait();
                         let start = Instant::now();
-                        pool.install(|| t.run_subgame(&root, &[], budget, &clock, None));
-                        start.elapsed()
+                        let waited = pool.install(|| t.run_subgame(&root, &[], budget, &clock, None));
+                        (start.elapsed(), waited)
                     })
                 })
                 .collect();
-            runs.into_iter().map(|r| r.join().expect("a search")).collect()
+            let mut runs: Vec<_> = runs.into_iter().map(|r| r.join().expect("a search")).collect();
+            runs.sort();
+            runs
         })
     }
 
@@ -2229,13 +2360,71 @@ mod tests {
         let slack = ms(1_000);
         let fair = Budget::new(share, Some(10_000), u64::MAX);
         for k in 1..=3u64 {
-            let walls = searches_together(k as usize, fair);
-            assert!(walls.iter().all(|&w| w >= ms(share * k * 8 / 10) && w < ms(share * k) + slack), "{k} together: {walls:?}");
+            let runs = searches_together(k as usize, fair, None);
+            assert!(runs.iter().all(|&(w, _)| w >= ms(share * k * 8 / 10) && w < ms(share * k) + slack), "{k} together: {runs:?}");
         }
-        let capped = searches_together(3, Budget::new(share, Some(450), u64::MAX));
-        assert!(capped.iter().all(|&w| w >= ms(450) && w < ms(450) + slack), "3 together, capped at 450 ms: {capped:?}");
-        let uncapped = searches_together(3, Budget::new(share, None, u64::MAX));
-        assert!(uncapped.iter().all(|&w| w >= ms(share) && w < ms(share) + slack), "3 together, no cap: {uncapped:?}");
+        let capped = searches_together(3, Budget::new(share, Some(450), u64::MAX), None);
+        assert!(capped.iter().all(|&(w, _)| w >= ms(450) && w < ms(450) + slack), "3 together, capped at 450 ms: {capped:?}");
+        let uncapped = searches_together(3, Budget::new(share, None, u64::MAX), None);
+        assert!(uncapped.iter().all(|&(w, _)| w >= ms(share) && w < ms(share) + slack), "3 together, no cap: {uncapped:?}");
+        assert!(capped.iter().chain(&uncapped).all(|&(_, waited)| waited == Duration::ZERO), "no slots, no wait");
+    }
+
+    /// With one slot three searches run one after another, each its whole share at the wall's pace, the later
+    /// ones waiting for the earlier: the third waits two shares and ends at three.
+    #[test]
+    fn with_one_slot_searches_together_run_one_after_another_each_its_whole_share() {
+        let share = 300;
+        let slack = ms(1_000);
+        let runs = searches_together(3, Budget::new(share, Some(10_000), u64::MAX), Some(1));
+        for (i, &(wall, waited)) in runs.iter().enumerate() {
+            let i = i as u64;
+            assert!(waited >= ms(share * i * 8 / 10) && waited < ms(share * i) + slack, "{runs:?}");
+            assert!(wall >= ms(share * (i + 1) * 8 / 10) && wall < ms(share * (i + 1)) + slack, "{runs:?}");
+        }
+    }
+
+    /// `n` searches asking `clock` for a slot `gap` apart, each holding it `hold` once it has one: the order they
+    /// got one in, and each one's wait.
+    fn holding_slots(clock: &ShareClock, budget: Budget, n: usize, gap: Duration, hold: Duration) -> (Vec<usize>, Vec<Duration>) {
+        let order = std::sync::Mutex::new(Vec::new());
+        let waits = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..n)
+                .map(|i| {
+                    let order = &order;
+                    s.spawn(move || {
+                        std::thread::sleep(gap * i as u32);
+                        let search = clock.enter(&budget);
+                        order.lock().expect("the order").push(i);
+                        std::thread::sleep(hold);
+                        search.waited()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().expect("a search")).collect()
+        });
+        (order.into_inner().expect("the order"), waits)
+    }
+
+    #[test]
+    fn searches_get_a_slot_in_the_order_they_asked_for_one() {
+        let clock = ShareClock::new();
+        clock.limit(std::num::NonZeroU32::new(2));
+        let (order, waits) = holding_slots(&clock, Budget::new(5_000, Some(9_000), 1), 5, ms(60), ms(300));
+        assert_eq!(order, [0, 1, 2, 3, 4], "{waits:?}");
+        assert!(waits[..2].iter().all(|&w| w < ms(60)), "two slots free: {waits:?}");
+        assert!(waits[2..].iter().all(|&w| w >= ms(150)), "the rest wait for one: {waits:?}");
+    }
+
+    #[test]
+    fn a_search_that_waited_as_long_as_its_budget_allows_runs_beside_the_slots_taken() {
+        let clock = ShareClock::new();
+        clock.limit(std::num::NonZeroU32::new(1));
+        let short = Budget::new(5_000, Some(1_500), 1);
+        let (order, waits) = holding_slots(&clock, short, 2, ms(0), ms(1_200));
+        assert_eq!(order.len(), 2);
+        let late = waits.iter().max().expect("two waits");
+        assert!(*late >= ms(450) && *late < ms(800), "let in at its latest start, 500 ms: {waits:?}");
     }
 
     #[test]

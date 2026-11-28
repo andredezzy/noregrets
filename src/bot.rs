@@ -107,8 +107,10 @@ pub struct SearchParams {
     /// time.
     pub time_ms: u64,
     /// The wall time an MCCFR resolve never passes, however many searches
-    /// run beside it. None caps it at `time_ms`: every resolve then stops at
-    /// `time_ms` of wall time, as before the share clock.
+    /// run beside it, counted from when it asks for a search slot (a resolve
+    /// let in late still runs `cfr::Budget::min_run`). None caps it at
+    /// `time_ms`: every resolve then stops at `time_ms` of wall time, as
+    /// before the share clock.
     pub max_ms: Option<u64>,
     pub max_iters: u64,
     /// Model opponents as lambda-rational (logit QRE) instead of fully
@@ -162,8 +164,11 @@ pub struct SearchWork {
     /// Traversals the resolve whose strategy answered ran.
     pub iterations: u64,
     /// Wall time spent resolving the decision, in ms: a round-rooted resolve
-    /// that missed the hero's infoset counts too.
+    /// that missed the hero's infoset counts too, and so does a wait for a
+    /// search slot.
     pub ms: u64,
+    /// The part of `ms` spent waiting for a search slot (`cfr::ShareClock`).
+    pub wait_ms: u64,
 }
 
 /// A search's action distribution, the routing that produced it, and, for an
@@ -481,15 +486,18 @@ impl Policy {
             (s.len() == acts.len()).then_some((acts, s))
         };
         let started = std::time::Instant::now();
-        let resolved = |acts, probs, solver: &crate::cfr::Trainer| SearchDist {
+        let in_ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let resolved = |acts, probs, solver: &crate::cfr::Trainer, waited| SearchDist {
             acts,
             probs,
             source: SearchSource::Resolve,
             work: Some(SearchWork {
                 iterations: solver.iterations(),
-                ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ms: in_ms(started.elapsed()),
+                wait_ms: in_ms(waited),
             }),
         };
+        let mut waited = std::time::Duration::ZERO;
         if let Some(r) = round {
             let spine = Spine {
                 hero: p,
@@ -498,7 +506,7 @@ impl Policy {
                 tokens: hist[r.hist_len..].to_vec(),
             };
             let start = tracker.map(|t| t.at_round_start());
-            let solver = resolve_subgame(
+            let (solver, wait) = resolve_subgame(
                 sabs.clone(),
                 train_cfg,
                 &r.real,
@@ -508,16 +516,17 @@ impl Policy {
                 leaf(),
                 Some(spine),
             );
+            waited += wait;
             if let Some((acts, s)) = strategy_at(&solver) {
-                return resolved(acts, s, &solver);
+                return resolved(acts, s, &solver, waited);
             }
         }
         // A round-rooted resolve samples the whole round and can miss the
         // hero's infoset (a 3-way flop facing a shove, live): rooted at the
         // decision itself, every hero iteration passes through it.
-        let solver = resolve_subgame(sabs, train_cfg, real, hist, params, tracker, leaf(), None);
+        let (solver, wait) = resolve_subgame(sabs, train_cfg, real, hist, params, tracker, leaf(), None);
         if let Some((acts, s)) = strategy_at(&solver) {
-            return resolved(acts, s, &solver);
+            return resolved(acts, s, &solver, waited + wait);
         }
         blueprint(rng)
     }
@@ -725,8 +734,9 @@ impl Policy {
 
 /// Build a fresh subgame solver rooted at `root` (hidden cards get resampled
 /// every traversal — from tracked ranges when a tracker is given) and train
-/// it for the given budget. The abstraction is shared with the caller so
-/// equity/bucket caches persist across decisions.
+/// it for the given budget, and how long it waited for a search slot. The
+/// abstraction is shared with the caller so equity/bucket caches persist
+/// across decisions.
 pub fn resolve_subgame(
     abs: Arc<Abstraction>,
     train_cfg: &TrainConfig,
@@ -736,7 +746,7 @@ pub fn resolve_subgame(
     tracker: Option<&RangeTracker>,
     leaf: Option<LeafCfg>,
     spine: Option<Spine>,
-) -> Trainer {
+) -> (Trainer, std::time::Duration) {
     let rnr = params.model_p.map(|p| crate::cfr::RnrCfg {
         model: crate::table::Baseline::Brasa,
         p,
@@ -752,17 +762,17 @@ pub fn resolve_subgame(
         .with_qre(params.qre_lambda)
         .with_spine(spine)
         .with_rnr(rnr);
-    match tracker {
+    let waited = match tracker {
         Some(tr) => {
             let sampler = move |h: &mut Hand, rng: &mut SmallRng| {
                 let holes = tr.sample_holes(h, rng);
                 h.resample_hidden_with(&holes, rng);
             };
-            t.run_subgame(root, root_hist, budget, &SEARCHES, Some(&sampler));
+            t.run_subgame(root, root_hist, budget, &SEARCHES, Some(&sampler))
         }
         None => t.run_subgame(root, root_hist, budget, &SEARCHES, None),
-    }
-    t
+    };
+    (t, waited)
 }
 
 // ---------------------------------------------------------------------------
@@ -925,7 +935,7 @@ mod tests {
             prune_after: u64::MAX,
             ..TrainConfig::default()
         };
-        let solver = resolve_subgame(
+        let (solver, _) = resolve_subgame(
             Arc::new(Abstraction::new(AbsConfig {
                 postflop_buckets: 6,
                 equity_rollouts: 50,
@@ -1757,7 +1767,7 @@ mod tests {
         }
         assert_eq!(h.street(), Street::Flop);
 
-        let solver = resolve_subgame(
+        let (solver, _) = resolve_subgame(
             abs.clone(),
             &train_cfg,
             &h,
@@ -1832,7 +1842,7 @@ mod tests {
                 model_p,
                 ..SearchParams::default()
             };
-            resolve_subgame(abs.clone(), &train_cfg, &h, &hist, params, None, None, None)
+            resolve_subgame(abs.clone(), &train_cfg, &h, &hist, params, None, None, None).0
         };
         // The opponent's infosets once the hero checks.
         let mut after = hist.clone();
