@@ -290,7 +290,7 @@ mod tests {
                 model_p: None,
                 menu: None,
                 final_iteration: false,
-                negative_regrets: false,
+                regrets: crate::bot::Regrets::Plus,
             },
             alpha: 0.5,
             seed: 42,

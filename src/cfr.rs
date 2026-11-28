@@ -513,6 +513,32 @@ impl Drop for SharedSearch<'_> {
     }
 }
 
+/// The traversals of a subgame search's batch: one iteration of its discounted CFR.
+const SUBGAME_BATCH: u64 = 1024;
+
+/// Discounted CFR (Brown & Sandholm 2019): after its `t`-th iteration a solve multiplies its positive regrets by
+/// t^alpha / (t^alpha + 1), its negative ones by t^beta / (t^beta + 1) and its strategy sums by (t / (t + 1))^gamma, each
+/// iteration's own updates unweighted. Old negative regrets fade fast, so an action that turns good recovers, while the
+/// average forgets the first iterations, which carry what the solve has since unlearned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dcfr {
+    pub alpha: f64,
+    pub beta: f64,
+    pub gamma: f64,
+}
+
+impl Dcfr {
+    /// The parameters the paper recommends.
+    pub const PAPER: Dcfr = Dcfr { alpha: 1.5, beta: 0.5, gamma: 2.0 };
+
+    /// The factors after iteration `t` (from 1): of positive regrets, of negative regrets, of strategy sums.
+    pub fn factors(&self, t: u64) -> (f64, f64, f64) {
+        let t = t as f64;
+        let (a, b) = (t.powf(self.alpha), t.powf(self.beta));
+        (a / (a + 1.0), b / (b + 1.0), (t / (t + 1.0)).powf(self.gamma))
+    }
+}
+
 /// What a search has spent: its wall time since it asked for a slot, the part of it spent waiting for one,
 /// and its share of the rest (never more than the rest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +658,11 @@ pub struct Trainer {
     /// blueprint training keeps Pluribus's negative-regret scheme, which the
     /// pruning depends on.
     plus: bool,
+    /// The history length of the one infoset whose regrets keep their negatives though `plus` floors the others:
+    /// a resolve's root (`bot::Regrets::NegativeAtRoot`).
+    keep_negative_at: Option<usize>,
+    /// Discounted CFR in a subgame search, one iteration a batch of traversals (`run_subgame`).
+    dcfr: Option<Dcfr>,
     /// Model opponents as lambda-rational (logit QRE) instead of
     /// regret-matching at their nodes. Subgame-only exploitation knob.
     qre_lambda: Option<f64>,
@@ -733,6 +764,8 @@ impl Trainer {
             iters_done: AtomicU64::new(0),
             leaf: None,
             plus: false,
+            keep_negative_at: None,
+            dcfr: None,
             qre_lambda: None,
             rnr: None,
             spine: None,
@@ -789,8 +822,20 @@ impl Trainer {
         self
     }
 
-    fn regret_floor(&self) -> f64 {
-        if self.plus {
+    /// The root's regrets keep their negatives at `depth` (the root's history length), as with `plus` off.
+    pub fn with_negative_root(mut self, depth: Option<usize>) -> Self {
+        self.keep_negative_at = depth;
+        self
+    }
+
+    pub fn with_dcfr(mut self, dcfr: Option<Dcfr>) -> Self {
+        self.dcfr = dcfr;
+        self
+    }
+
+    /// The floor of the regrets of an infoset whose history is `depth` long.
+    fn regret_floor(&self, depth: usize) -> f64 {
+        if self.plus && self.keep_negative_at != Some(depth) {
             0.0
         } else {
             2.0 * self.cfg.prune_threshold
@@ -887,7 +932,7 @@ impl Trainer {
             }
             let stop = search.arrived + budget.stop_after(spent, pace);
             let t0 = self.iters_done.load(Ordering::Relaxed);
-            let batch = 1024.min(budget.iters - t0);
+            let batch = SUBGAME_BATCH.min(budget.iters - t0);
             let ran = AtomicU64::new(0);
             (0..batch).into_par_iter().for_each(|j| {
                 // WARNING: the clock was read only between batches, and one batch of a four-way flop, reading cold pages of
@@ -912,9 +957,13 @@ impl Trainer {
                     None => h.resample_hidden(None, &mut rng),
                 }
                 let mut hist = root_hist.to_vec();
-                self.traverse(&h, &mut hist, traverser, t as f64, 1.0, false, model_opp, &mut rng);
+                let weight = if self.dcfr.is_some() { 1.0 } else { t as f64 };
+                self.traverse(&h, &mut hist, traverser, weight, 1.0, false, model_opp, &mut rng);
             });
             self.iters_done.fetch_add(ran.into_inner(), Ordering::Relaxed);
+            if let Some(d) = self.dcfr {
+                self.discount(d.factors(self.iterations().div_ceil(SUBGAME_BATCH)));
+            }
         }
         search.waited()
     }
@@ -1042,7 +1091,7 @@ impl Trainer {
                 node_util += sigma[i] * utils[i];
             }
 
-            let floor = self.regret_floor();
+            let floor = self.regret_floor(hist.len());
             self.nodes.update(key, |regret, _| {
                 for i in 0..acts.len() {
                     if explore[i] {
@@ -1221,7 +1270,7 @@ impl Trainer {
             *u = self.leaf_rollout(h, &bp_hist, &bs, traverser, lc, model, rng);
             node_util += sigma[b] * *u;
         }
-        let floor = self.regret_floor();
+        let floor = self.regret_floor(hist.len());
         self.nodes.update(&key, |regret, _| {
             for (r, &u) in regret.iter_mut().zip(&utils) {
                 *r = (*r + weight * (u - node_util)).max(floor);
@@ -1312,6 +1361,14 @@ impl Trainer {
             }
         }
         h.utilities()[traverser] as f64
+    }
+
+    /// Multiplies every infoset's positive regrets by `pos`, its negative ones by `neg` and its strategy sums by `sums`.
+    fn discount(&self, (pos, neg, sums): (f64, f64, f64)) {
+        self.nodes.for_each_mut(|regret, strat| {
+            regret.iter_mut().for_each(|r| *r *= if *r > 0.0 { pos } else { neg });
+            strat.iter_mut().for_each(|s| *s *= sums);
+        });
     }
 
     /// Scales every infoset's strategy sums by `factor` (see `train --strat-discount`).
@@ -2198,6 +2255,43 @@ mod tests {
         let mut negative = 0;
         t.nodes.for_each(|_, regret, _| negative += regret.iter().filter(|&&r| r < 0.0).count());
         assert!(negative > 0, "some regret went negative and stayed there");
+    }
+
+    #[test]
+    fn discounted_cfr_keeps_positive_regrets_longer_than_negative_ones_and_forgets_early_strategy_sums() {
+        let (pos, neg, sums) = Dcfr::PAPER.factors(1);
+        assert_eq!((pos, neg, sums), (0.5, 0.5, 0.25));
+        let (pos, neg, sums) = Dcfr::PAPER.factors(4);
+        assert!((pos - 8.0 / 9.0).abs() < 1e-12 && (neg - 2.0 / 3.0).abs() < 1e-12 && (sums - 0.64).abs() < 1e-12);
+        let (pos, neg, _) = Dcfr::PAPER.factors(100);
+        assert!(pos > 0.999 && neg < 0.91, "at 100 iterations a positive regret keeps {pos}, a negative one {neg}");
+    }
+
+    /// The root alone keeps its negative regrets: every other infoset stays floored at zero, as CFR+.
+    #[test]
+    fn a_subgame_solver_with_negative_regrets_at_the_root_floors_every_other_infoset() {
+        let t = push_fold_trainer().with_plus(true).with_negative_root(Some(0));
+        let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
+        t.run_subgame(&h, &[], Budget::new(5_000, None, 2_000), &SEARCHES, None);
+        let (mut at_root, mut elsewhere) = (0, 0);
+        t.nodes.for_each(|key, regret, _| {
+            let negative = regret.iter().filter(|&&r| r < 0.0).count();
+            if key.len() == 2 { at_root += negative } else { elsewhere += negative }
+        });
+        assert!(at_root > 0 && elsewhere == 0, "{at_root} negative regrets at the root, {elsewhere} elsewhere");
+    }
+
+    #[test]
+    fn a_discounted_subgame_search_keeps_negative_regrets_and_a_strategy() {
+        let t = push_fold_trainer().with_dcfr(Some(Dcfr::PAPER));
+        let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
+        t.run_subgame(&h, &[], Budget::new(5_000, None, 4_096), &SEARCHES, None);
+        let mut negative = 0;
+        t.nodes.for_each(|_, regret, _| negative += regret.iter().filter(|&&r| r < 0.0).count());
+        assert!(negative > 0, "some regret went negative and stayed there");
+        let aa = preflop_bucket([make_card(12, 0), make_card(12, 1)]);
+        let root = t.avg_strategy(aa, &[]).expect("the root's average");
+        assert!((root.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{root:?}");
     }
 
     fn ms(ms: u64) -> Duration {
