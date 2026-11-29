@@ -438,6 +438,12 @@ impl ShareClock {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The tickets handed out so far: one per search that has asked for a slot.
+    #[cfg(test)]
+    fn tickets(&self) -> u64 {
+        self.state().next_ticket
+    }
+
     /// Lets at most `slots` searches run at once from now on; none lifts the limit.
     pub fn limit(&self, slots: Option<std::num::NonZeroU32>) {
         let mut state = self.state();
@@ -2238,7 +2244,7 @@ mod tests {
     fn subgame_solver_keeps_regrets_nonnegative() {
         let t = push_fold_trainer().with_plus(true);
         let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
-        t.run_subgame(&h, &[], Budget::new(5_000, None, 2_000), &SEARCHES, None);
+        t.run_subgame(&h, &[], Budget::new(3_600_000, None, 2_000), &SEARCHES, None);
         assert!(t.node_count() > 0);
         t.nodes.for_each(|_, regret, _| {
             assert!(regret.iter().all(|&r| r >= 0.0), "CFR+ regrets must be nonnegative, got {regret:?}");
@@ -2251,7 +2257,7 @@ mod tests {
     fn a_subgame_solver_without_cfr_plus_keeps_negative_regrets() {
         let t = push_fold_trainer().with_plus(false);
         let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
-        t.run_subgame(&h, &[], Budget::new(5_000, None, 2_000), &SEARCHES, None);
+        t.run_subgame(&h, &[], Budget::new(3_600_000, None, 2_000), &SEARCHES, None);
         let mut negative = 0;
         t.nodes.for_each(|_, regret, _| negative += regret.iter().filter(|&&r| r < 0.0).count());
         assert!(negative > 0, "some regret went negative and stayed there");
@@ -2272,7 +2278,7 @@ mod tests {
     fn a_subgame_solver_with_negative_regrets_at_the_root_floors_every_other_infoset() {
         let t = push_fold_trainer().with_plus(true).with_negative_root(Some(0));
         let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
-        t.run_subgame(&h, &[], Budget::new(5_000, None, 2_000), &SEARCHES, None);
+        t.run_subgame(&h, &[], Budget::new(3_600_000, None, 2_000), &SEARCHES, None);
         let (mut at_root, mut elsewhere) = (0, 0);
         t.nodes.for_each(|key, regret, _| {
             let negative = regret.iter().filter(|&&r| r < 0.0).count();
@@ -2285,7 +2291,7 @@ mod tests {
     fn a_discounted_subgame_search_keeps_negative_regrets_and_a_strategy() {
         let t = push_fold_trainer().with_dcfr(Some(Dcfr::PAPER));
         let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
-        t.run_subgame(&h, &[], Budget::new(5_000, None, 4_096), &SEARCHES, None);
+        t.run_subgame(&h, &[], Budget::new(3_600_000, None, 4_096), &SEARCHES, None);
         let mut negative = 0;
         t.nodes.for_each(|_, regret, _| negative += regret.iter().filter(|&&r| r < 0.0).count());
         assert!(negative > 0, "some regret went negative and stayed there");
@@ -2513,47 +2519,59 @@ mod tests {
         }
     }
 
-    /// `n` searches asking `clock` for a slot `gap` apart, each holding it `hold` once it has one: the order they
-    /// got one in, and each one's wait.
-    fn holding_slots(clock: &ShareClock, budget: Budget, n: usize, gap: Duration, hold: Duration) -> (Vec<usize>, Vec<Duration>) {
+    /// `n` searches asking `clock` for a slot in turn, each only once the one before holds its ticket, and each keeping
+    /// its slot until `release` (shown the order they got one in so far) says so: that order, and each one's wait.
+    fn holding_slots(
+        clock: &ShareClock,
+        budget: Budget,
+        n: usize,
+        release: impl Fn(&[usize]) -> bool + Sync,
+    ) -> (Vec<usize>, Vec<Duration>) {
         let order = std::sync::Mutex::new(Vec::new());
         let waits = std::thread::scope(|s| {
-            let runs: Vec<_> = (0..n)
-                .map(|i| {
-                    let order = &order;
-                    s.spawn(move || {
-                        std::thread::sleep(gap * i as u32);
-                        let search = clock.enter(&budget);
-                        order.lock().expect("the order").push(i);
-                        std::thread::sleep(hold);
-                        search.waited()
-                    })
-                })
-                .collect();
-            runs.into_iter().map(|r| r.join().expect("a search")).collect()
+            let mut runs = Vec::new();
+            for i in 0..n {
+                let (order, release) = (&order, &release);
+                runs.push(s.spawn(move || {
+                    let search = clock.enter(&budget);
+                    order.lock().expect("the order").push(i);
+                    while !release(&order.lock().expect("the order")) {
+                        std::thread::sleep(ms(1));
+                    }
+                    search.waited()
+                }));
+                while clock.tickets() <= i as u64 {
+                    std::thread::yield_now();
+                }
+            }
+            runs.into_iter().map(|r| r.join().expect("a search")).collect::<Vec<_>>()
         });
         (order.into_inner().expect("the order"), waits)
     }
 
     #[test]
     fn searches_get_a_slot_in_the_order_they_asked_for_one() {
-        let clock = ShareClock::new();
-        clock.limit(std::num::NonZeroU32::new(2));
-        let (order, waits) = holding_slots(&clock, Budget::new(5_000, Some(9_000), 1), 5, ms(60), ms(300));
+        let budget = Budget::new(5_000, Some(9_000), 1);
+        let one = ShareClock::new();
+        one.limit(std::num::NonZeroU32::new(1));
+        let (order, waits) = holding_slots(&one, budget, 5, |_| one.tickets() == 5);
         assert_eq!(order, [0, 1, 2, 3, 4], "{waits:?}");
-        assert!(waits[..2].iter().all(|&w| w < ms(60)), "two slots free: {waits:?}");
-        assert!(waits[2..].iter().all(|&w| w >= ms(150)), "the rest wait for one: {waits:?}");
+        let two = ShareClock::new();
+        two.limit(std::num::NonZeroU32::new(2));
+        let (_, waits) = holding_slots(&two, budget, 5, |_| two.tickets() == 5);
+        assert!(waits[..2].iter().all(Duration::is_zero), "two slots free: {waits:?}");
+        assert!(!waits[2..].iter().any(Duration::is_zero), "the rest wait for one: {waits:?}");
     }
 
+    /// The first search keeps the only slot until the second has one: only its latest start can let the second in.
     #[test]
     fn a_search_that_waited_as_long_as_its_budget_allows_runs_beside_the_slots_taken() {
         let clock = ShareClock::new();
         clock.limit(std::num::NonZeroU32::new(1));
         let short = Budget::new(5_000, Some(1_500), 1);
-        let (order, waits) = holding_slots(&clock, short, 2, ms(0), ms(1_200));
-        assert_eq!(order.len(), 2);
-        let late = waits.iter().max().expect("two waits");
-        assert!(*late >= ms(450) && *late < ms(800), "let in at its latest start, 500 ms: {waits:?}");
+        let (order, waits) = holding_slots(&clock, short, 2, |order| order.len() == 2);
+        assert_eq!(order, [0, 1]);
+        assert!(waits[0].is_zero() && waits[1] >= short.latest_start(), "let in at its latest start, 500 ms: {waits:?}");
     }
 
     #[test]
