@@ -1103,6 +1103,11 @@ impl Trainer {
         n
     }
 
+    /// Every visited infoset's key and strategy sums.
+    pub fn for_each_strategy_sum(&self, mut f: impl FnMut(&[u8], &[f64])) {
+        self.nodes.for_each(|key, _, strat| f(key, strat));
+    }
+
     /// Normalized average strategy for an infoset, if visited.
     pub fn avg_strategy(&self, bucket: u16, hist: &[u8]) -> Option<Vec<f64>> {
         normalize(&self.nodes.strat(&make_key(bucket, hist))?)
