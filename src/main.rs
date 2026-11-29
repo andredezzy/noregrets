@@ -553,6 +553,10 @@ enum Cmd {
         rake_bp: u32,
         #[arg(long, default_value_t = 0)]
         ev_samples: usize,
+        /// The last street trained (`preflop`, or `flop` for lines whose heads-up flops the blueprint plays); the
+        /// hand past it is frozen to the blueprint.
+        #[arg(long, default_value = "preflop")]
+        limit: String,
         #[arg(long)]
         out: String,
     },
@@ -1472,7 +1476,12 @@ fn main() {
             }
         }
 
-        Cmd::PreflopTrain { blueprint, roots, iters, seed, rnr_p, rake_bp, ev_samples, out } => {
+        Cmd::PreflopTrain { blueprint, roots, iters, seed, rnr_p, rake_bp, ev_samples, limit, out } => {
+            let limit = match limit.as_str() {
+                "preflop" => pluribus::engine::Street::Preflop,
+                "flop" => pluribus::engine::Street::Flop,
+                other => die(&format!("--limit is preflop or flop, got {other}")),
+            };
             use std::io::Write;
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
             let bp = Arc::new(Blueprint::load(&blueprint).unwrap_or_else(|e| die(&format!("cannot load {blueprint}: {e}"))));
@@ -1481,7 +1490,7 @@ fn main() {
             let roots: Vec<pluribus::patch::PreflopRoot> = serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("roots: {e}")));
             let mut w = std::io::BufWriter::new(std::fs::File::create(&out).unwrap_or_else(|e| die(&format!("cannot write {out}: {e}"))));
             for root in &roots {
-                let r = match pluribus::patch::train_root(&bp, &abs, root, iters, seed, rnr_p, rake_bp) {
+                let r = match pluribus::patch::train_root(&bp, &abs, root, iters, seed, rnr_p, rake_bp, limit) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("{e}");
@@ -1492,11 +1501,12 @@ fn main() {
                 let mut line = serde_json::json!({
                     "name": root.name, "hist": hex(&r.hist), "iterations": r.iterations, "seconds": r.seconds,
                     "strategies": r.strategies.iter().map(|(k, p)| (hex(k), serde_json::json!(p))).collect::<serde_json::Map<_, _>>(),
+                    "visits": r.strategies.iter().zip(&r.visits).map(|((k, _), &v)| (hex(k), serde_json::json!(v.round()))).collect::<serde_json::Map<_, _>>(),
                 });
                 if ev_samples > 0 {
                     let t0 = std::time::Instant::now();
-                    let before = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, &|b, h| bp.get(b, h).map(<[f32]>::to_vec)).unwrap_or_default();
-                    let after = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, &|b, h| trained.get(&pluribus::cfr::make_key(b, h).to_vec()).cloned()).unwrap_or_default();
+                    let before = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, limit, &|b, h| bp.get(b, h).map(<[f32]>::to_vec)).unwrap_or_default();
+                    let after = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, limit, &|b, h| trained.get(&pluribus::cfr::make_key(b, h).to_vec()).cloned()).unwrap_or_default();
                     let as_json = |v: &[(u16, f64, f64)]| v.iter().map(|&(b, m, s)| (b.to_string(), serde_json::json!([m, s]))).collect::<serde_json::Map<_, _>>();
                     line["ev_before"] = serde_json::Value::Object(as_json(&before));
                     line["ev_after"] = serde_json::Value::Object(as_json(&after));
@@ -1512,9 +1522,15 @@ fn main() {
             let unhex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex key")).collect::<Vec<u8>>();
             let mut patches = Vec::new();
             for file in &patch {
-                let text = std::fs::read_to_string(file).unwrap_or_else(|e| die(&format!("cannot read {file}: {e}")));
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| die(&format!("{file}: {e}")));
+                // line by line: a root's trained infosets can run to millions, its line to hundreds of MB
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(std::fs::File::open(file).unwrap_or_else(|e| die(&format!("cannot read {file}: {e}"))));
+                for line in reader.lines() {
+                    let line = line.unwrap_or_else(|e| die(&format!("{file}: {e}")));
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| die(&format!("{file}: {e}")));
                     for (k, p) in v["strategies"].as_object().into_iter().flatten() {
                         let probs: Vec<f32> = serde_json::from_value(p.clone()).unwrap_or_else(|e| die(&format!("{file}: {e}")));
                         patches.push((unhex(k), probs));
