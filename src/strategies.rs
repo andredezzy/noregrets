@@ -579,6 +579,16 @@ impl StrategyMap {
         w.write_all(tail)
     }
 
+    /// Locks the file this map is read in place from in RAM (`mlock`), so other processes' memory pressure cannot page it
+    /// out: true once locked, false for a map read into memory, which has no file to lock. Locking reads every page in,
+    /// and a second process that maps the same file shares those pages.
+    pub fn lock_in_ram(&self) -> std::io::Result<bool> {
+        match &self.groups.map {
+            Some(map) => map.lock().map(|()| true),
+            None => Ok(false),
+        }
+    }
+
     /// The map in the file at `path`, read in place, and the tail written after it. A file that is
     /// not one [`StrategyMap::write_mapped`] wrote, or is cut short, is an error.
     pub fn map(path: &str) -> std::io::Result<(StrategyMap, Vec<u8>)> {
@@ -769,6 +779,10 @@ mod tests {
         }
         assert_eq!(mapped.get(&make_key(9, &[1, 2, 3])), None);
         assert_eq!(mapped, map);
+        assert!(mapped.lock_in_ram().unwrap(), "a mapped file locks in RAM");
+        let (second, _) = StrategyMap::map(path).unwrap();
+        assert_eq!(second, map, "a second mapping of a locked file reads the same");
+        assert!(!map.lock_in_ram().unwrap(), "a map in memory has no file to lock");
         // an insert into a mapped map shadows it, and a freeze lays both out in memory
         let mut grown = mapped.clone();
         grown.insert(&make_key(12, &[9, 9]), &[1.0]);
