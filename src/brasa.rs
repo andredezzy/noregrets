@@ -60,6 +60,16 @@ pub struct Model {
     /// made it 17%, 31% and 36%: the search saw folds no one makes.
     #[serde(default)]
     pub facing_reraised: Option<[[[(f64, f64); 6]; 3]; 2]>,
+    /// `facing`'s multiway thresholds with four or more players still in the hand, by street; None faces those bets by
+    /// `facing`'s multiway ones (and serializes as before). Live (2026-11-26 to 29) each player facing the bot's bets
+    /// of 3 to 6 pots continued 26% of the time heads-up, 21% three-handed, 19% four-handed and 18% with five or more,
+    /// where one multiway table had them all at 32-38%: the search expected a caller in 83% of those five-handed pots,
+    /// against 52% live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_mw4: Option<[[(f64, f64); 6]; 3]>,
+    /// The same for the bot's bets (`facing_bot`'s multiway thresholds otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_bot_mw4: Option<[[(f64, f64); 6]; 3]>,
     /// How far a read strays (0 strongest, 1 weakest), as the sd of a normal noise: preflop; postflop unbet; postflop
     /// facing each of the six sizes.
     pub preflop_noise: f64,
@@ -129,6 +139,8 @@ impl Default for Model {
                 ],
             ],
             facing_reraised: None,
+            facing_mw4: None,
+            facing_bot_mw4: None,
             preflop_noise: 0.08,
             unbet_noise: 0.3,
             facing_noise: [0.2, 0.2, 0.2, 0.2, 0.05, 0.05],
@@ -485,12 +497,14 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let bet = f64::from(h.to_call());
     let call = bet.min(f64::from(h.stack(p)));
     let size = size_bucket(call / (pot - bet).max(1.0));
-    let facing = match &m.facing_reraised {
-        Some(reraised) if h.street_commit(p) > 0 => reraised,
-        _ if h.aggressor() == Some(bot) => &m.facing_bot,
-        _ => &m.facing,
+    // four or more players in: the four-handed thresholds when the model has them
+    let four = h.live_count() >= 4;
+    let facing: &[[(f64, f64); 6]; 3] = match &m.facing_reraised {
+        Some(reraised) if h.street_commit(p) > 0 => &reraised[table],
+        _ if h.aggressor() == Some(bot) => m.facing_bot_mw4.as_ref().filter(|_| four).unwrap_or(&m.facing_bot[table]),
+        _ => m.facing_mw4.as_ref().filter(|_| four).unwrap_or(&m.facing[table]),
     };
-    let (raise, cont) = facing[table][st][size];
+    let (raise, cont) = facing[st][size];
     let guess = rng.random::<f64>() < m.facing_guess[size];
     let r = if guess {
         rng.random::<f64>()
@@ -757,6 +771,51 @@ mod tests {
             (0..200).filter(|_| intent_by(&m, &shove, bot, &mut rng) != Intent::Fold).count()
         };
         assert_eq!((goes_on(bettor), goes_on(NO_BOT)), (200, 0));
+    }
+
+    /// A flop bet of `bet` faced by the next player with `n` players in: everyone limped and the big blind checked.
+    fn facing_flop_bet_among(n: usize, bet: u32) -> Hand {
+        let cfg = HandConfig { num_players: n, stack: 100_000, ..HandConfig::default() };
+        let deck: [u8; 52] = std::array::from_fn(|i| i as u8);
+        let mut h = Hand::new(&cfg, 0, deck);
+        while h.street() == Street::Preflop {
+            h.apply(PlayerAction::CheckCall);
+        }
+        h.apply(PlayerAction::RaiseTo(bet));
+        assert_eq!((h.street(), h.live_count()), (Street::Flop, n));
+        h
+    }
+
+    #[test]
+    fn four_or_more_players_face_a_bet_by_the_four_handed_thresholds_when_the_model_has_them() {
+        // Four or more in, everyone continues; three in, no one does; the bot's bets by the bot's own (no one).
+        let m = Model {
+            facing: [[[(-1.0, -1.0); 6]; 3]; 2],
+            facing_bot: [[[(-1.0, -1.0); 6]; 3]; 2],
+            facing_mw4: Some([[(-1.0, 2.0); 6]; 3]),
+            facing_bot_mw4: Some([[(-1.0, -1.0); 6]; 3]),
+            facing_guess: [0.0; 6],
+            ..Model::default()
+        };
+        let goes_on = |m: &Model, h: &Hand, bot: usize| {
+            let mut rng = SmallRng::seed_from_u64(37);
+            (0..200).filter(|_| intent_by(m, h, bot, &mut rng) != Intent::Fold).count()
+        };
+        let (three, four, five) = (facing_flop_bet_among(3, 200), facing_flop_bet_among(4, 200), facing_flop_bet_among(5, 200));
+        assert_eq!((goes_on(&m, &three, NO_BOT), goes_on(&m, &four, NO_BOT), goes_on(&m, &five, NO_BOT)), (0, 200, 200));
+        let bettor = four.aggressor().expect("someone bet");
+        assert_eq!(goes_on(&m, &four, bettor), 0);
+        // without the tables, four face the bet as three
+        let without = Model { facing_mw4: None, facing_bot_mw4: None, ..m };
+        assert_eq!(goes_on(&without, &four, NO_BOT), 0);
+    }
+
+    #[test]
+    fn a_model_without_four_handed_thresholds_serializes_as_before() {
+        let v = serde_json::to_value(Model::default()).expect("serializes");
+        assert!(v.get("facing_mw4").is_none() && v.get("facing_bot_mw4").is_none());
+        let back: Model = serde_json::from_value(v).expect("reads back");
+        assert!(back.facing_mw4.is_none() && back.facing_bot_mw4.is_none());
     }
 
     #[test]
