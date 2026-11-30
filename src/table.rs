@@ -153,7 +153,7 @@ impl Table {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Baseline {
     /// Uniform random over the abstract action menu.
     Random,
@@ -161,7 +161,22 @@ pub enum Baseline {
     Caller,
     /// Brasa's players, as measured (see `brasa`).
     Brasa,
+    /// Brasa's players by a model of their own rates instead of the one in play (`brasa::model`): a server's second
+    /// model, which a request names.
+    BrasaBy(&'static crate::brasa::Model),
 }
+
+// A model holds floats and no equality of its own: two baselines by a model are the same when they hold the same one.
+impl PartialEq for Baseline {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Baseline::BrasaBy(a), Baseline::BrasaBy(b)) => std::ptr::eq(*a, *b),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+impl Eq for Baseline {}
 
 impl std::str::FromStr for Baseline {
     type Err = String;
@@ -180,6 +195,7 @@ pub fn baseline_action(b: Baseline, h: &Hand, bot: usize, abs: &Abstraction, rng
     match b {
         Baseline::Caller => AbsAction::CheckCall,
         Baseline::Brasa => crate::brasa::action(h, bot, abs, rng),
+        Baseline::BrasaBy(m) => crate::brasa::action_by(m, h, bot, abs, rng),
         Baseline::Random => {
             let acts = abs.abstract_actions(h);
             acts[rng.random_range(0..acts.len())]

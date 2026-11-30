@@ -156,6 +156,9 @@ pub struct SearchParams {
     pub final_iteration: bool,
     /// How the MCCFR resolve keeps its regrets: CFR+ by default.
     pub regrets: Regrets,
+    /// The Brasa model the search's opponents play in its model share (`model_p`): None the one in play
+    /// (`brasa::model`), else this one, a server's second model that a request names.
+    pub brasa: Option<&'static crate::brasa::Model>,
 }
 
 /// How an MCCFR resolve keeps its regrets. Floored at zero (CFR+), an action that loses in almost every sample regains
@@ -228,6 +231,7 @@ impl Default for SearchParams {
             menu: None,
             final_iteration: false,
             regrets: Regrets::Plus,
+            brasa: None,
         }
     }
 }
@@ -800,7 +804,7 @@ pub fn resolve_subgame(
     spine: Option<Spine>,
 ) -> (Trainer, std::time::Duration) {
     let rnr = params.model_p.map(|p| crate::cfr::RnrCfg {
-        model: crate::table::Baseline::Brasa,
+        model: params.brasa.map_or(crate::table::Baseline::Brasa, crate::table::Baseline::BrasaBy),
         p,
     });
     let leaf = leaf.map(|l| LeafCfg {
@@ -1013,6 +1017,7 @@ mod tests {
                 menu: None,
                 final_iteration: false,
                 regrets: Regrets::Plus,
+                brasa: None,
             },
             None,
             None,
@@ -1420,6 +1425,7 @@ mod tests {
                 menu: None,
                 final_iteration: false,
                 regrets: Regrets::Plus,
+                brasa: None,
             },
             &train_cfg,
             Some(&tracker),
@@ -1503,6 +1509,7 @@ mod tests {
                     menu: None,
                     final_iteration: false,
                     regrets: Regrets::Plus,
+                    brasa: None,
                 },
                 &train_cfg,
                 Some(&tracker),
@@ -1577,6 +1584,7 @@ mod tests {
             menu: None,
             final_iteration: false,
             regrets: Regrets::Plus,
+            brasa: None,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         for _ in 0..4 {
@@ -1716,6 +1724,7 @@ mod tests {
             menu: None,
             final_iteration: false,
             regrets: Regrets::Plus,
+            brasa: None,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         table.apply_abs(AbsAction::CheckCall, &abs);
@@ -1832,6 +1841,7 @@ mod tests {
             menu: None,
             final_iteration: false,
             regrets: Regrets::Plus,
+            brasa: None,
         };
         // EV of calling 800 real: .42(+900) - .58(900) = -144 < fold -100.
         let mut rng = SmallRng::seed_from_u64(9);
@@ -1927,6 +1937,7 @@ mod tests {
                 menu: None,
                 final_iteration: false,
                 regrets: Regrets::Plus,
+                brasa: None,
             },
             Some(&tracker),
             Some(LeafCfg {

@@ -530,8 +530,13 @@ fn fold_or_check(h: &Hand, acts: &[AbsAction]) -> AbsAction {
 /// The action a Brasa player takes at `h` on the abstraction's menu: its [`intent`], a raise
 /// landing on the abstract size nearest to its own.
 pub fn action(h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> AbsAction {
+    action_by(model(), h, bot, abs, rng)
+}
+
+/// [`action`] by the rates of `m`: a server's second model, which a request names, instead of the one in play.
+pub fn action_by(m: &Model, h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> AbsAction {
     let acts = abs.abstract_actions(h);
-    match intent(h, bot, rng) {
+    match intent_by(m, h, bot, rng) {
         Intent::Fold => fold_or_check(h, &acts),
         Intent::CheckCall => AbsAction::CheckCall,
         Intent::RaiseTo(target) => nearest_raise(h, &acts, abs, target),
@@ -744,6 +749,22 @@ mod tests {
         let shove = facing_flop_bet_with("7s 3h", 2000);
         let (q, g) = (continue_share(&quiet, &shove, 2000), continue_share(&guessing, &shove, 2000));
         assert!(q < 0.02 && g > 0.1, "continues a ten-pot shove with air read strictly {q}, half at random {g}");
+    }
+
+    #[test]
+    fn a_player_acts_by_the_model_it_is_given() {
+        // One model has everyone continue a flop bet, the other no one; a baseline holding either plays it.
+        let goes_on: &'static Model = Box::leak(Box::new(Model { facing: [[[(-1.0, 2.0); 6]; 3]; 2], facing_bot: [[[(-1.0, 2.0); 6]; 3]; 2], facing_guess: [0.0; 6], ..Model::default() }));
+        let folds: &'static Model = Box::leak(Box::new(Model { facing: [[[(-1.0, -1.0); 6]; 3]; 2], facing_bot: [[[(-1.0, -1.0); 6]; 3]; 2], facing_guess: [0.0; 6], ..Model::default() }));
+        let h = facing_flop_bet_with("7s 3h", 200);
+        let abs = Abstraction::new(AbsConfig { postflop_buckets: 4, equity_rollouts: 20, dist_runouts: 4, runout_rollouts: 8, cache_cap: 1000, ..AbsConfig::default() });
+        let mut rng = SmallRng::seed_from_u64(41);
+        let folded = |b: crate::table::Baseline, rng: &mut SmallRng| (0..100).filter(|_| crate::table::baseline_action(b, &h, NO_BOT, &abs, rng) == AbsAction::Fold).count();
+        assert_eq!(folded(crate::table::Baseline::BrasaBy(goes_on), &mut rng), 0);
+        assert_eq!(folded(crate::table::Baseline::BrasaBy(folds), &mut rng), 100);
+        assert_eq!(crate::table::Baseline::BrasaBy(goes_on), crate::table::Baseline::BrasaBy(goes_on));
+        assert_ne!(crate::table::Baseline::BrasaBy(goes_on), crate::table::Baseline::BrasaBy(folds));
+        assert_ne!(crate::table::Baseline::BrasaBy(goes_on), crate::table::Baseline::Brasa);
     }
 
     #[test]

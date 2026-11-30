@@ -291,6 +291,7 @@ mod tests {
                 menu: None,
                 final_iteration: false,
                 regrets: crate::bot::Regrets::Plus,
+                brasa: None,
             },
             alpha: 0.5,
             seed: 42,
