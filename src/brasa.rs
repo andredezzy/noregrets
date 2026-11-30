@@ -81,6 +81,18 @@ pub struct Model {
     /// median rank 0.24 against 0.10: about half their shoves are any two cards.
     #[serde(default = "short_shove_default")]
     pub short_shove: f64,
+    /// Facing a bet that players ahead called on the street, size it against the pot before their calls (as the bet's
+    /// first facer did) instead of the pot their calls grew. Live (25,578 hands to 2026-11-30) a player behind a
+    /// caller continued about as often as the first facer of the same bet (3-6 pots 19% against 20%, 1.5-3 pots 31%
+    /// against 28%), where m16, sizing it against the grown pot, read a 3-pot bet behind one caller as 0.75 pots and
+    /// continued it 39% (41% at 1.5-3 pots). Off it stays out of the model's JSON, so the models before it keep their
+    /// hashes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub size_before_calls: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Below this effective stack (the player's chips against the raiser's, in big blinds) a Brasa player facing a raise
@@ -137,6 +149,7 @@ impl Default for Model {
             range_from: 2,
             guess_calls_from: 4,
             short_shove: short_shove_default(),
+            size_before_calls: false,
         }
     }
 }
@@ -484,7 +497,8 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     // K3-kind shove live had come from such a stack. Sized by the whole bet, the model folded them as if facing 9 pots.
     let bet = f64::from(h.to_call());
     let call = bet.min(f64::from(h.stack(p)));
-    let size = size_bucket(call / (pot - bet).max(1.0));
+    let called = if m.size_before_calls { f64::from(h.called()) } else { 0.0 };
+    let size = size_bucket(call / (pot - bet - called).max(1.0));
     let facing = match &m.facing_reraised {
         Some(reraised) if h.street_commit(p) > 0 => reraised,
         _ if h.aggressor() == Some(bot) => &m.facing_bot,
@@ -765,6 +779,43 @@ mod tests {
         assert_eq!(crate::table::Baseline::BrasaBy(goes_on), crate::table::Baseline::BrasaBy(goes_on));
         assert_ne!(crate::table::Baseline::BrasaBy(goes_on), crate::table::Baseline::BrasaBy(folds));
         assert_ne!(crate::table::Baseline::BrasaBy(goes_on), crate::table::Baseline::Brasa);
+    }
+
+    /// A three-handed flop K-9-2 (pot 300) where the small blind bets `bet` and the big blind calls: the button, with
+    /// `hole`, faces it behind a caller.
+    fn facing_flop_bet_behind_a_caller(hole: &str, bet: u32) -> Hand {
+        let cards = parse_cards(&format!("{hole} Ah Qh Jd Td Kc 9c 2d")).expect("cards parse");
+        let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+        for (i, &c) in cards.iter().enumerate() {
+            deck.insert(i, c);
+        }
+        let deck: [u8; 52] = deck.try_into().expect("52 cards");
+        let cfg = HandConfig { num_players: 3, stack: 100_000, ..HandConfig::default() };
+        let mut h = Hand::new(&cfg, 0, deck);
+        for _ in 0..3 {
+            h.apply(PlayerAction::CheckCall);
+        }
+        assert_eq!((h.street(), h.to_act(), h.pot()), (Street::Flop, 1, 300));
+        h.apply(PlayerAction::RaiseTo(bet));
+        h.apply(PlayerAction::CheckCall);
+        assert_eq!(h.to_act(), 0);
+        h
+    }
+
+    #[test]
+    fn a_player_behind_a_caller_sizes_the_bet_against_the_pot_before_the_calls_when_the_model_says_so() {
+        // Multiway flop thresholds: everyone continues a bet of up to 0.8 pots, no one one of 3 to 6 pots. A 4-pot bet
+        // (1200 into 300) behind a caller is 0.8 pots of the pot the call grew (1200 against 1500), 4 of the one before.
+        let mut quiet = Model { facing_noise: [0.0; 6], facing_guess: [0.0; 6], ..Model::default() };
+        quiet.facing[1][0][1] = (-1.0, 2.0);
+        quiet.facing[1][0][4] = (-1.0, -1.0);
+        let before = Model { size_before_calls: true, ..quiet.clone() };
+        let h = facing_flop_bet_behind_a_caller("7s 3h", 1200);
+        assert_eq!((continue_share(&quiet, &h, 200), continue_share(&before, &h, 200)), (1.0, 0.0));
+        // Off, the field stays out of the model's JSON: the defaults' hash is the one production has.
+        let json = serde_json::to_value(Model::default()).expect("serializes");
+        assert!(json.get("size_before_calls").is_none());
+        assert!(serde_json::to_value(&before).expect("serializes")["size_before_calls"].as_bool() == Some(true));
     }
 
     #[test]

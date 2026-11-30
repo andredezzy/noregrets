@@ -82,6 +82,10 @@ pub struct Hand {
     n_raises: u8,
     /// The seat whose bet or raise is the street's current bet; none before anyone bets on it (preflop, the blinds).
     aggressor: Option<usize>,
+    /// The chips called on this street since its current bet was made: a raise or a new street clears it. A player
+    /// facing the bet behind callers can size it against the pot before their calls ([`crate::brasa::Model`]'s
+    /// `size_before_calls`).
+    called: u32,
     terminal: bool,
     /// The house's cut of every contested pot, in basis points (500 = 5%); 0 trains and plays rake free.
     rake_bp: u32,
@@ -132,6 +136,7 @@ impl Hand {
             min_raise_inc: cfg.bb,
             n_raises: 0,
             aggressor: None,
+            called: 0,
             terminal: false,
             rake_bp: 0,
         };
@@ -169,6 +174,7 @@ impl Hand {
             PlayerAction::CheckCall => {
                 let pay = self.to_call().min(self.stacks[p]);
                 self.commit(p, pay);
+                self.called += pay;
                 self.acted[p] = true;
             }
             PlayerAction::RaiseTo(x) => match self.raise_bounds() {
@@ -176,6 +182,7 @@ impl Hand {
                     // Raising impossible: degrade to call.
                     let pay = self.to_call().min(self.stacks[p]);
                     self.commit(p, pay);
+                    self.called += pay;
                     self.acted[p] = true;
                 }
                 Some((lo, hi)) => {
@@ -195,6 +202,7 @@ impl Hand {
                     self.current_bet = x;
                     self.n_raises = self.n_raises.saturating_add(1);
                     self.aggressor = Some(p);
+                    self.called = 0;
                     self.acted[p] = true;
                 }
             },
@@ -438,6 +446,7 @@ impl Hand {
         self.min_raise_inc = self.bb;
         self.n_raises = 0;
         self.aggressor = None;
+        self.called = 0;
         self.acted = [false; MAX_PLAYERS];
 
         let can_act = (0..self.n)
@@ -505,6 +514,12 @@ impl Hand {
     }
     pub fn street_commit(&self, p: usize) -> u32 {
         self.street_commit[p]
+    }
+    /// The chips called on this street since its current bet was made (a call all in for less counts what it paid):
+    /// `pot - to_call - called` is the pot the bet's first facer sized it against, for a player who put nothing in on
+    /// the street before it, whoever called ahead.
+    pub fn called(&self) -> u32 {
+        self.called
     }
     #[allow(dead_code)]
     pub fn hand_commit(&self, p: usize) -> u32 {
@@ -611,6 +626,29 @@ mod tests {
         assert_eq!(h.street(), Street::Preflop);
         assert_eq!(h.to_call(), 100);
         assert!(!h.is_terminal());
+    }
+
+    #[test]
+    fn the_chips_called_since_the_streets_bet_count_until_a_raise_or_the_next_street() {
+        let mut h = Hand::new(&cfg(4), 0, fresh_deck());
+        h.apply(CheckCall); // under the gun calls the big blind
+        h.apply(CheckCall); // the button
+        h.apply(CheckCall); // the small blind completes
+        assert_eq!(h.called(), 250);
+        h.apply(CheckCall); // the big blind checks
+        assert_eq!((h.street(), h.pot(), h.called()), (Street::Flop, 400, 0));
+        h.apply(RaiseTo(400)); // the small blind bets a pot
+        h.apply(CheckCall);
+        h.apply(CheckCall);
+        // The button faces the bet behind two callers: less their calls, the pot is the one the bet went into.
+        assert_eq!((h.to_act(), h.called(), h.pot() - h.to_call() - h.called()), (0, 800, 400));
+        h.apply(RaiseTo(1200));
+        assert_eq!(h.called(), 0, "a raise is a new bet to call");
+        h.apply(CheckCall);
+        assert_eq!(h.called(), 800);
+        h.apply(CheckCall);
+        h.apply(CheckCall);
+        assert_eq!((h.street(), h.called()), (Street::Turn, 0));
     }
 
     #[test]
