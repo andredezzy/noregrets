@@ -118,6 +118,10 @@ impl Default for AbsConfig {
 ///   and 33%, then all-in alone; a preflop key also holds the effective stack's
 ///   band ([`stack_band`]), and every key the raises its menu offers at that
 ///   stack ([`Abstraction::key_bucket`]), so one key never meets two menus.
+/// - `LeanMix`: a lean tree for tables of up to nine (2026-12-01), where the six-max menu's tree grows 153-fold:
+///   preflop one open (75% of the pot, 2.9 bb) and one 3-bet (a pot), then all-in alone; postflop `Pluribus`'s sizes
+///   while three players or fewer are live, and with four or more one first-in bet (75%) and all-in, raises all-in
+///   alone ([`Abstraction::menu_at`]). Last in the list, so the shapes before it keep their stored indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum MenuShape {
     Wide,
@@ -125,6 +129,7 @@ pub enum MenuShape {
     PluribusFinePre,
     PluribusOverbet,
     BrasaPre,
+    LeanMix,
 }
 
 /// K-medians cluster centers, one set per street. Two feature families
@@ -534,6 +539,10 @@ impl Abstraction {
             (MenuShape::BrasaPre, Street::Preflop, 2) => &[0, 1, 3],
             (MenuShape::BrasaPre, Street::Preflop, 3..=5) => &[0, 1],
             (MenuShape::BrasaPre, Street::Preflop, _) => &[],
+            // LeanMix's preflop: one open, one 3-bet, then all-in alone.
+            (MenuShape::LeanMix, Street::Preflop, 0) => &[3],
+            (MenuShape::LeanMix, Street::Preflop, 1) => &[4],
+            (MenuShape::LeanMix, Street::Preflop, _) => &[],
             // Every other shape shares the 2026-07 preflop menu.
             (_, Street::Preflop, 0) => &[1, 2, 3, 4],
             (_, Street::Preflop, 1) => &[2, 4, 6],
@@ -552,6 +561,18 @@ impl Abstraction {
             (_, _, 0) => &[2, 4],
             (_, _, 1) => &[4],
             (_, _, _) => &[],
+        }
+    }
+
+    /// The sizes the player to act at `h` may bet or raise to: [`bet_menu`](Self::bet_menu)'s, except under
+    /// [`MenuShape::LeanMix`] postflop with four or more players live, one first-in bet (75%) and raises all-in alone.
+    /// The players live follow from the line, so one infoset key still names one menu.
+    pub fn menu_at(&self, h: &Hand) -> &'static [u8] {
+        match self.cfg.menu {
+            MenuShape::LeanMix if h.street() != Street::Preflop && h.live_count() >= 4 => {
+                if h.n_raises() == 0 { &[3] } else { &[] }
+            }
+            _ => self.bet_menu(h.street(), h.n_raises()),
         }
     }
 
@@ -574,7 +595,7 @@ impl Abstraction {
 
         if let Some((lo, hi)) = h.raise_bounds() {
             let mut seen: Vec<u32> = Vec::with_capacity(4);
-            for &i in self.bet_menu(h.street(), h.n_raises()) {
+            for &i in self.menu_at(h) {
                 let t = Self::bet_target(h, i).clamp(lo, hi);
                 if t < hi && !seen.contains(&t) {
                     seen.push(t);
@@ -628,7 +649,7 @@ impl Abstraction {
         if self.cfg.menu != MenuShape::BrasaPre {
             return card;
         }
-        let menu = self.bet_menu(h.street(), h.n_raises());
+        let menu = self.menu_at(h);
         let mut offered = 0u16;
         for a in self.abstract_actions(h) {
             offered |= match a {
@@ -1412,6 +1433,40 @@ mod tests {
             let a = abs().with_menu(menu);
             assert_eq!(a.abstract_actions(&h), vec![AbsAction::Fold, AbsAction::CheckCall], "{menu:?}");
         }
+    }
+
+    /// LeanMix opens one size and 3-bets one, then only shoves; after the flop it bets Pluribus's sizes three-handed
+    /// or fewer, and one size with four or more live, where a bet is raised only all in.
+    #[test]
+    fn lean_mix_bets_one_size_preflop_and_in_pots_of_four_or_more() {
+        let a = Abstraction::new(AbsConfig { menu: MenuShape::LeanMix, ..AbsConfig::default() });
+        let mut h = h6();
+        assert_eq!(a.abstract_actions(&h), [AbsAction::Fold, AbsAction::CheckCall, AbsAction::Bet(3), AbsAction::AllIn]);
+        let mut opened = h.clone();
+        opened.apply(a.concrete(&opened, AbsAction::Bet(3)));
+        assert_eq!(opened.current_bet(), 287, "75% of the pot after the call: 2.9 big blinds");
+        assert_eq!(a.abstract_actions(&opened), [AbsAction::Fold, AbsAction::CheckCall, AbsAction::Bet(4), AbsAction::AllIn]);
+        opened.apply(a.concrete(&opened, AbsAction::Bet(4)));
+        assert_eq!(a.abstract_actions(&opened), [AbsAction::Fold, AbsAction::CheckCall, AbsAction::AllIn]);
+        // Six limp to the flop: one bet size.
+        let mut three = h.clone();
+        while h.street() == Street::Preflop {
+            h.apply(PlayerAction::CheckCall);
+        }
+        assert_eq!(h.live_count(), 6);
+        assert_eq!(a.abstract_actions(&h), [AbsAction::CheckCall, AbsAction::Bet(3), AbsAction::AllIn]);
+        h.apply(a.concrete(&h, AbsAction::Bet(3)));
+        assert_eq!(a.abstract_actions(&h), [AbsAction::Fold, AbsAction::CheckCall, AbsAction::AllIn]);
+        // Three fold, three limp to the flop: Pluribus's sizes.
+        for _ in 0..3 {
+            three.apply(PlayerAction::Fold);
+        }
+        while three.street() == Street::Preflop {
+            three.apply(PlayerAction::CheckCall);
+        }
+        assert_eq!(three.live_count(), 3);
+        assert_eq!(a.abstract_actions(&three), abs().abstract_actions(&three));
+        assert_eq!(a.abstract_actions(&three), [AbsAction::CheckCall, AbsAction::Bet(2), AbsAction::Bet(4), AbsAction::AllIn]);
     }
 
     /// A memo bound holds every memo to it, and a bucket forgotten when a memo starts over comes
