@@ -550,10 +550,22 @@ pub fn action(h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> Ab
 /// [`action`] by the rates of `m`: a server's second model, which a request names, instead of the one in play.
 pub fn action_by(m: &Model, h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> AbsAction {
     let acts = abs.abstract_actions(h);
+    action_by_acts(m, h, bot, abs, &acts, rng)
+}
+
+/// [`action_by`] when the caller already computed `acts = abs.abstract_actions(h)`.
+pub fn action_by_acts(
+    m: &Model,
+    h: &Hand,
+    bot: usize,
+    abs: &Abstraction,
+    acts: &[AbsAction],
+    rng: &mut SmallRng,
+) -> AbsAction {
     match intent_by(m, h, bot, rng) {
-        Intent::Fold => fold_or_check(h, &acts),
+        Intent::Fold => fold_or_check(h, acts),
         Intent::CheckCall => AbsAction::CheckCall,
-        Intent::RaiseTo(target) => nearest_raise(h, &acts, abs, target),
+        Intent::RaiseTo(target) => nearest_raise(h, acts, abs, target),
     }
 }
 

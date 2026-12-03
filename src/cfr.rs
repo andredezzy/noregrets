@@ -228,9 +228,18 @@ impl Nodes {
         });
     }
 
-    /// Every node's regrets and strategy sums, for `f` to change.
-    fn for_each_mut(&self, f: impl FnMut(&mut [f64], &mut [f64])) {
-        self.for_each_mut_where(|_| true, f);
+    /// Parallel mutation of every node's regrets and strategy sums across the independent shards.
+    fn for_each_mut_par(&self, f: impl Fn(&mut [f64], &mut [f64]) + Sync) {
+        self.shards.par_iter().for_each(|shard| {
+            let mut values = [0.0f64; 2 * MAX_ACTS];
+            for r in shard.write().unwrap().table.iter_mut() {
+                let n = r.actions();
+                r.read(&mut values[..2 * n]);
+                let (regret, strat) = values[..2 * n].split_at_mut(n);
+                f(regret, strat);
+                r.write(&values[..2 * n]);
+            }
+        });
     }
 
     /// Every node whose key passes `keep`, its regrets and strategy sums for `f` to change.
@@ -1003,6 +1012,58 @@ impl Trainer {
         let acts = self.abs.abstract_actions(h);
         let n = acts.len();
         debug_assert!(n <= MAX_ACTS);
+
+        let step = self.spine.as_ref().and_then(|sp| sp.step_at(hist, h, &acts));
+        if let Some((si, real, true)) = step {
+            // The hero's already-taken action this round: fixed, no
+            // learning at this node.
+            let mut child = h.clone();
+            child.apply(real);
+            let depth = hist.len();
+            hist.push(acts[si].token());
+            if !child.is_terminal() && child.street() != h.street() {
+                hist.push(TOKEN_STREET_SEP);
+            }
+            let v = self.traverse(&child, hist, traverser, weight, own_reach, prune_ok, model_opp, rng);
+            hist.truncate(depth);
+            return v;
+        }
+
+        if p != traverser && model_opp {
+            // RNR model traversal: the opponent plays the fixed model and
+            // contributes nothing to the learned average strategy, so we skip
+            // bucketing and node-map lookups entirely unless cloning a blueprint.
+            let a = if let Some(opp) = &self.rnr_opp {
+                let bucket = self.abs.key_bucket(h, h.hole(p), rng);
+                match opp.get(bucket, hist) {
+                    Some(s) if s.len() == acts.len() && s.iter().sum::<f32>() > 0.0 => {
+                        let mut probs = [0.0f64; MAX_ACTS];
+                        for (dst, &x) in probs[..n].iter_mut().zip(s) {
+                            *dst = x as f64;
+                        }
+                        acts[sample_index(&probs[..n], rng)]
+                    }
+                    // Unseen/mismatched: the clone's fallback is check/call.
+                    _ => AbsAction::CheckCall,
+                }
+            } else {
+                let model = self.rnr.as_ref().expect("model_opp without rnr").model;
+                let a = crate::table::baseline_action_with_acts(model, h, traverser, &self.abs, &acts, rng);
+                if acts.contains(&a) {
+                    a
+                } else {
+                    acts[0]
+                }
+            };
+            let mut child = h.clone();
+            child.apply(self.abs.concrete(h, a));
+            hist.push(a.token());
+            if !child.is_terminal() && child.street() != h.street() {
+                hist.push(TOKEN_STREET_SEP);
+            }
+            return self.traverse(&child, hist, traverser, weight, own_reach, prune_ok, model_opp, rng);
+        }
+
         let bucket = self.abs.key_bucket(h, h.hole(p), rng);
         // Key built on the stack; the map is queried by slice and a heap
         // key is allocated only on the infoset's first visit.
@@ -1026,118 +1087,79 @@ impl Trainer {
         let sigma = &sigma_buf[..n];
         let regrets = &regrets_buf[..n];
 
-        let step = self.spine.as_ref().and_then(|sp| sp.step_at(hist, h, &acts));
-        if let Some((si, real, true)) = step {
-            // The hero's already-taken action this round: fixed, no
-            // learning at this node.
-            let mut child = h.clone();
-            child.apply(real);
-            let depth = hist.len();
-            hist.push(acts[si].token());
-            if !child.is_terminal() && child.street() != h.street() {
-                hist.push(TOKEN_STREET_SEP);
-            }
-            let v = self.traverse(&child, hist, traverser, weight, own_reach, prune_ok, model_opp, rng);
-            hist.truncate(depth);
-            return v;
-        }
-
         if p == traverser {
-            // RNR (Johanson et al. 2008): the strategy kept is the average over every iteration,
-            // those against the model included. Against the model no opponent is a learner to
-            // accumulate it at its own node, so the traverser adds its strategy here, weighted by
-            // its own reach. Self-play updates each seat at five nodes of every six traversals
-            // (as a non-traverser), the model only in the one where it traverses: (players - 1)
-            // keeps the two at the RNR mixture's p : 1 - p.
-            if model_opp && !(self.cfg.snapshot_avg && h.street() != Street::Preflop) {
-                let scale = weight * own_reach * (h.num_players() - 1) as f64;
-                self.nodes.update(key, |_, strat| {
-                    for (st, &s) in strat.iter_mut().zip(sigma) {
-                        *st += scale * s;
-                    }
-                });
-            }
             // Full-width over own actions, with negative-regret pruning.
             let pluribus = self.cfg.pluribus_prune;
             let mut explore = [true; MAX_ACTS];
+            let mut utils = [0.0f64; MAX_ACTS];
+            let mut node_util = 0.0;
             if prune_ok && !(pluribus && h.street() == Street::River) {
-                for (e, &r) in explore.iter_mut().zip(regrets) {
+                for (e, &r) in explore[..n].iter_mut().zip(regrets) {
                     *e = r >= self.cfg.prune_threshold
                         || (!pluribus && rng.random::<f64>() >= self.cfg.prune_prob);
                 }
-            }
-            let explore = &mut explore[..n];
-            let mut children: Vec<Hand> = Vec::with_capacity(acts.len());
-            for (i, &a) in acts.iter().enumerate() {
-                let mut child = h.clone();
-                child.apply(self.child_action(h, a, i, step));
-                if pluribus && child.is_terminal() {
-                    explore[i] = true; // terminal payoffs are never pruned
+                let mut children: Vec<Hand> = Vec::with_capacity(n);
+                for (i, &a) in acts.iter().enumerate() {
+                    let mut child = h.clone();
+                    child.apply(self.child_action(h, a, i, step));
+                    if pluribus && child.is_terminal() {
+                        explore[i] = true; // terminal payoffs are never pruned
+                    }
+                    children.push(child);
                 }
-                children.push(child);
-            }
-            if !explore.iter().any(|&e| e) {
-                explore.iter_mut().for_each(|e| *e = true);
+                if !explore[..n].iter().any(|&e| e) {
+                    explore[..n].iter_mut().for_each(|e| *e = true);
+                }
+                for (i, &a) in acts.iter().enumerate() {
+                    if !explore[i] {
+                        continue;
+                    }
+                    let child = &children[i];
+                    let depth = hist.len();
+                    hist.push(a.token());
+                    if !child.is_terminal() && child.street() != h.street() {
+                        hist.push(TOKEN_STREET_SEP);
+                    }
+                    utils[i] = self.traverse(child, hist, traverser, weight, own_reach * sigma[i], prune_ok, model_opp, rng);
+                    hist.truncate(depth);
+                    node_util += sigma[i] * utils[i];
+                }
+            } else {
+                // No pruning: avoid heap-allocating `Vec<Hand>` and apply each child on the stack.
+                for (i, &a) in acts.iter().enumerate() {
+                    let mut child = h.clone();
+                    child.apply(self.child_action(h, a, i, step));
+                    let depth = hist.len();
+                    hist.push(a.token());
+                    if !child.is_terminal() && child.street() != h.street() {
+                        hist.push(TOKEN_STREET_SEP);
+                    }
+                    utils[i] = self.traverse(&child, hist, traverser, weight, own_reach * sigma[i], prune_ok, model_opp, rng);
+                    hist.truncate(depth);
+                    node_util += sigma[i] * utils[i];
+                }
             }
 
-            let mut utils = [0.0f64; MAX_ACTS];
-            let mut node_util = 0.0;
-            for (i, &a) in acts.iter().enumerate() {
-                if !explore[i] {
-                    continue;
-                }
-                let child = &children[i];
-                let depth = hist.len();
-                hist.push(a.token());
-                if !child.is_terminal() && child.street() != h.street() {
-                    hist.push(TOKEN_STREET_SEP);
-                }
-                utils[i] = self.traverse(child, hist, traverser, weight, own_reach * sigma[i], prune_ok, model_opp, rng);
-                hist.truncate(depth);
-                node_util += sigma[i] * utils[i];
-            }
-
+            // RNR (Johanson et al. 2008): accumulate hero's strategy and regret in one lock.
+            let strat_scale = if model_opp && !(self.cfg.snapshot_avg && h.street() != Street::Preflop) {
+                Some(weight * own_reach * (h.num_players() - 1) as f64)
+            } else {
+                None
+            };
             let floor = self.regret_floor(hist.len());
-            self.nodes.update(key, |regret, _| {
-                for i in 0..acts.len() {
+            self.nodes.update(key, |regret, strat| {
+                if let Some(scale) = strat_scale {
+                    for (st, &s) in strat.iter_mut().zip(sigma) {
+                        *st += scale * s;
+                    }
+                }
+                for i in 0..n {
                     if explore[i] {
                         regret[i] = (regret[i] + weight * (utils[i] - node_util)).max(floor);
                     }
                 }
             });
             node_util
-        } else if model_opp {
-            // RNR model traversal: the opponent plays the fixed model and
-            // contributes nothing to the learned average strategy. A cloned
-            // blueprint opponent (rnr_opp) takes precedence over the baseline
-            // model; both are fixed, not learned.
-            let a = if let Some(opp) = &self.rnr_opp {
-                let p = h.to_act();
-                let bucket = self.abs.key_bucket(h, h.hole(p), rng);
-                match opp.get(bucket, hist) {
-                    Some(s) if s.len() == acts.len() && s.iter().sum::<f32>() > 0.0 => {
-                        let probs: Vec<f64> = s.iter().map(|&x| x as f64).collect();
-                        acts[sample_index(&probs, rng)]
-                    }
-                    // Unseen/mismatched: the clone's fallback is check/call.
-                    _ => AbsAction::CheckCall,
-                }
-            } else {
-                let model = self.rnr.as_ref().expect("model_opp without rnr").model;
-                let a = crate::table::baseline_action(model, h, traverser, &self.abs, rng);
-                if acts.contains(&a) {
-                    a
-                } else {
-                    acts[0]
-                }
-            };
-            let mut child = h.clone();
-            child.apply(self.abs.concrete(h, a));
-            hist.push(a.token());
-            if !child.is_terminal() && child.street() != h.street() {
-                hist.push(TOKEN_STREET_SEP);
-            }
-            self.traverse(&child, hist, traverser, weight, own_reach, prune_ok, model_opp, rng)
         } else {
             // Sample one opponent action from their modeled strategy
             // (regret matching, or logit QRE when exploiting) and
@@ -1341,22 +1363,29 @@ impl Trainer {
     ) -> f64 {
         let mut h = h.clone();
         let mut hist = hist.to_vec();
+        let mut probs = [0.0f64; MAX_ACTS];
         while !h.is_terminal() {
             let p = h.to_act();
             let acts = lc.abs.abstract_actions(&h);
+            let n = acts.len();
             let a = match model {
                 Some(m) if p != traverser => {
-                    let a = crate::table::baseline_action(m, &h, traverser, &lc.abs, rng);
+                    let a = crate::table::baseline_action_with_acts(m, &h, traverser, &lc.abs, &acts, rng);
                     if acts.contains(&a) { a } else { acts[0] }
                 }
                 _ => {
                     let bucket = lc.abs.key_bucket(&h, h.hole(p), rng);
-                    let mut probs: Vec<f64> = match lc.blueprint.get(bucket, &hist) {
-                        Some(s) if s.len() == acts.len() => s.iter().map(|&x| x as f64).collect(),
-                        _ => vec![1.0 / acts.len() as f64; acts.len()],
-                    };
-                    apply_bias(&mut probs, &acts, biases[p]);
-                    acts[sample_index(&probs, rng)]
+                    let ps = &mut probs[..n];
+                    match lc.blueprint.get(bucket, &hist) {
+                        Some(s) if s.len() == n => {
+                            for (dst, &x) in ps.iter_mut().zip(s) {
+                                *dst = x as f64;
+                            }
+                        }
+                        _ => ps.fill(1.0 / n as f64),
+                    }
+                    apply_bias(ps, &acts, biases[p]);
+                    acts[sample_index(ps, rng)]
                 }
             };
             let street_before = h.street();
@@ -1371,7 +1400,7 @@ impl Trainer {
 
     /// Multiplies every infoset's positive regrets by `pos`, its negative ones by `neg` and its strategy sums by `sums`.
     fn discount(&self, (pos, neg, sums): (f64, f64, f64)) {
-        self.nodes.for_each_mut(|regret, strat| {
+        self.nodes.for_each_mut_par(|regret, strat| {
             regret.iter_mut().for_each(|r| *r *= if *r > 0.0 { pos } else { neg });
             strat.iter_mut().for_each(|s| *s *= sums);
         });
@@ -1379,7 +1408,7 @@ impl Trainer {
 
     /// Scales every infoset's strategy sums by `factor` (see `train --strat-discount`).
     pub fn discount_strategy(&self, factor: f64) {
-        self.nodes.for_each_mut(|_, strat| strat.iter_mut().for_each(|s| *s *= factor));
+        self.nodes.for_each_mut_par(|_, strat| strat.iter_mut().for_each(|s| *s *= factor));
     }
 
     /// Snapshot mode: add every postflop infoset's current regret-matching
