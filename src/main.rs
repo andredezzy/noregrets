@@ -160,13 +160,13 @@ enum Cmd {
         /// and late in a long run one visit's loss of a fraction of a chip crosses them.
         #[arg(long)]
         prune_per_weight: bool,
-        /// On resume, count iteration weights from the checkpoint's count: linear CFR restarts there, the
+        /// (Without --resume this and --regret-discount do nothing.) On resume, count iteration weights from the checkpoint's count: linear CFR restarts there, the
         /// checkpoint's regrets and strategy sums a prior (scale them with --regret-discount and --strat-discount).
-        #[arg(long, requires = "resume")]
+        #[arg(long)]
         restart_weights: bool,
         /// On resume, scale every regret by this factor: the current strategies stay, and the iterations to come
         /// move them sooner.
-        #[arg(long, default_value_t = 1.0, requires = "resume")]
+        #[arg(long, default_value_t = 1.0)]
         regret_discount: f64,
         /// Count each preflop infoset's visits during this run (as the traverser, as an opponent) and write them
         /// here as `hex key<TAB>traverser<TAB>opponent` lines.
