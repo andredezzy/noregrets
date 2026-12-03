@@ -104,6 +104,26 @@ pub struct Model {
     /// hashes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub size_before_calls: bool,
+    /// Preflop, facing raises after putting chips in by choice on the street (a limp, a call or a raise; a blind
+    /// posted is not one): (re-raise, continue) by the raises faced and their size, as `facing_raise`. None faces
+    /// them as `facing_raise`. Live (305,529 R$0.10 decisions to 2026-12-02 19:30Z) a limper facing an iso-raise
+    /// under 3 bb continued far more than a player facing it fresh, and a 3-bettor facing a jam continued about
+    /// twice as often: on the next day's hands the split read actions 456 nats better [310, 653] than one table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_raise_invested: Option<[[(f64, f64); 6]; 2]>,
+}
+
+/// Preflop, whether `p` put chips in by choice on the street: a limp, a call or a raise. The blinds' posts are not
+/// one: the big blind has put more than its blind in, anyone else at least a big blind.
+pub fn invested_preflop(h: &Hand, p: usize) -> bool {
+    let n = h.num_players();
+    let bb_seat = if n == 2 { (h.button() + 1) % n } else { (h.button() + 2) % n };
+    let commit = h.street_commit(p);
+    if p == bb_seat {
+        commit > h.big_blind()
+    } else {
+        commit >= h.big_blind()
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -167,6 +187,7 @@ impl Default for Model {
             guess_calls_from: 4,
             short_shove: short_shove_default(),
             size_before_calls: false,
+            facing_raise_invested: None,
         }
     }
 }
@@ -473,7 +494,10 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         } else {
             let size = h.current_bet() / bb;
             let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
-            m.facing_raise[(raises - 1).min(1)][z]
+            match &m.facing_raise_invested {
+                Some(invested) if invested_preflop(h, p) => invested[(raises - 1).min(1)][z],
+                _ => m.facing_raise[(raises - 1).min(1)][z],
+            }
         };
         return if r >= cont {
             Intent::Fold
@@ -724,6 +748,39 @@ mod tests {
         let deep = shoves_over_an_open(10_000);
         assert!((short - Model::default().short_shove).abs() < 0.015, "20 bb with 7-2 shoves {short}");
         assert!(deep < 0.005, "100 bb with 7-2 shoves {deep}");
+    }
+
+    /// A six-max hand, the button at seat 3 (small blind 4, big blind 5, seat 0 first to act), after `acts`.
+    fn preflop_after(acts: &[PlayerAction]) -> Hand {
+        let cfg = HandConfig { num_players: 6, stack: 10_000, ..HandConfig::default() };
+        let mut h = Hand::new(&cfg, 3, std::array::from_fn(|i| i as u8));
+        for &a in acts {
+            h.apply(a);
+        }
+        h
+    }
+
+    #[test]
+    fn a_limper_facing_a_raise_reads_it_by_the_invested_thresholds_when_the_model_has_them() {
+        use PlayerAction::{CheckCall, Fold, RaiseTo};
+        let folds = Model { preflop_noise: 1e-9, facing_raise: [[(-1.0, 0.0); 6]; 2], ..Model::default() };
+        let calls = Model { facing_raise_invested: Some([[(-1.0, 2.0); 6]; 2]), ..folds.clone() };
+        // seat 0 limps, the button raises to 3 bb, the blinds fold: seat 0 faces the raise with a limp in
+        let limper = preflop_after(&[CheckCall, Fold, Fold, RaiseTo(300), Fold, Fold]);
+        // seat 1 raises to 3 bb, everyone folds to the big blind, which has only its blind in
+        let fresh = preflop_after(&[Fold, RaiseTo(300), Fold, Fold, Fold]);
+        assert_eq!((limper.to_act(), fresh.to_act()), (0, 5));
+        assert!(invested_preflop(&limper, 0) && !invested_preflop(&fresh, 5));
+        let mut rng = SmallRng::seed_from_u64(5);
+        assert_eq!(intent_by(&calls, &limper, NO_BOT, &mut rng), Intent::CheckCall);
+        assert_eq!(intent_by(&folds, &limper, NO_BOT, &mut rng), Intent::Fold);
+        assert_eq!(intent_by(&calls, &fresh, NO_BOT, &mut rng), Intent::Fold);
+        // the small blind that completed has put chips in by choice; one that only posted has not
+        let completed = preflop_after(&[Fold, Fold, Fold, Fold, CheckCall, RaiseTo(400)]);
+        assert!(invested_preflop(&completed, 4));
+        let posted = preflop_after(&[Fold, Fold, Fold, RaiseTo(300)]);
+        assert!(!invested_preflop(&posted, 4) && posted.to_act() == 4);
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("facing_raise_invested").is_none());
     }
 
     #[test]
