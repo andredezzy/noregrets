@@ -117,10 +117,23 @@ pub struct Model {
     /// before it as they were, the random draws included.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub preflop_guess: f64,
+    /// A preflop read is the hole's rank raised to this power before its noise (a random read's uniform draw too):
+    /// below 1 the strongest holes' reads spread apart and the middling ones' crowd together, so a player folds a
+    /// middling hand to a jam now and then but aces almost never. 1 keeps the models before it as they were.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub preflop_power: f64,
 }
 
 fn is_zero(x: &f64) -> bool {
     *x == 0.0
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
 }
 
 /// Preflop, whether `p` put chips in by choice on the street: a limp, a call or a raise. The blinds' posts are not
@@ -199,6 +212,7 @@ impl Default for Model {
             size_before_calls: false,
             facing_raise_invested: None,
             preflop_guess: 0.0,
+            preflop_power: 1.0,
         }
     }
 }
@@ -486,9 +500,9 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let bb = h.big_blind();
     if h.street() == Street::Preflop {
         let r = if m.preflop_guess > 0.0 && rng.random::<f64>() < m.preflop_guess {
-            rng.random::<f64>()
+            rng.random::<f64>().powf(m.preflop_power)
         } else {
-            read(preflop_rank(h.hole(p)), m.preflop_noise, rng)
+            read(preflop_rank(h.hole(p)).powf(m.preflop_power), m.preflop_noise, rng)
         };
         if h.can_check() {
             return if r < m.bb_raise {
@@ -799,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn a_share_of_preflop_players_read_their_hole_at_random_when_the_model_says_so() {
+    fn a_share_of_preflop_players_read_their_hole_at_random_and_a_power_keeps_aces_in_when_the_model_says_so() {
         // seat 0, first to act, holds aces: a close read never folds them unopened; at random they fold as any hand
         let cfg = HandConfig { num_players: 6, stack: 10_000, ..HandConfig::default() };
         let cards = parse_cards("As Ah").expect("cards parse");
@@ -818,6 +832,13 @@ mod tests {
         let f = folds(&random);
         assert!((f - 0.5 * 0.7).abs() < 0.015, "aces fold {f}, a random read folds 70% of the time");
         assert!(serde_json::to_value(Model::default()).expect("serializes").get("preflop_guess").is_none());
+        // a power below 1 spreads the strongest reads apart: with the threshold where the same share of holes
+        // continues (0.3^0.5 for 30%), aces cross it far less often under the same noise
+        let flat = Model { preflop_noise: 0.3, ..close.clone() };
+        let spread = Model { preflop_power: 0.5, unopened: (0.1f64.sqrt(), 0.3f64.sqrt()), ..flat.clone() };
+        let (f1, f2) = (folds(&flat), folds(&spread));
+        assert!(f2 < f1 / 2.0, "aces fold {f1} flat, {f2} spread");
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("preflop_power").is_none());
     }
 
     #[test]
