@@ -202,6 +202,9 @@ pub struct SearchWork {
     pub ms: u64,
     /// The part of `ms` spent waiting for a search slot (`cfr::ShareClock`).
     pub wait_ms: u64,
+    /// The leaf rollouts' blueprint reads, and those that found no strategy and played uniformly
+    /// ([`crate::cfr::Trainer::leaf_reads`]).
+    pub leaf_reads: (u64, u64),
 }
 
 /// A search's action distribution, the routing that produced it, and, for an
@@ -551,6 +554,7 @@ impl Policy {
                 iterations: solver.iterations(),
                 ms: in_ms(started.elapsed()),
                 wait_ms: in_ms(waited),
+                leaf_reads: solver.leaf_reads(),
             }),
         };
         let mut waited = std::time::Duration::ZERO;

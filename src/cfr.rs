@@ -709,6 +709,8 @@ pub struct Trainer {
     baselines: DashMap<InfoKey, Vec<f32>, ahash::RandomState>,
     /// Each preflop infoset's visits (traverser, opponent) when counted ([`Trainer::with_preflop_visits`]).
     preflop_visits: Option<DashMap<Vec<u8>, [u64; 2], ahash::RandomState>>,
+    /// The leaf rollouts' blueprint reads, and those that found no strategy for the spot and played uniformly.
+    leaf_reads: [AtomicU64; 2],
 }
 
 const BASELINE_ALPHA: f32 = 0.5;
@@ -795,6 +797,7 @@ impl Trainer {
             vr: false,
             baselines: DashMap::with_hasher(ahash::RandomState::new()),
             preflop_visits: None,
+            leaf_reads: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
@@ -1379,6 +1382,7 @@ impl Trainer {
     ) -> f64 {
         let mut h = h.clone();
         let mut hist = hist.to_vec();
+        let (mut reads, mut unseen) = (0u64, 0u64);
         while !h.is_terminal() {
             let p = h.to_act();
             let acts = lc.abs.abstract_actions(&h);
@@ -1389,9 +1393,13 @@ impl Trainer {
                 }
                 _ => {
                     let bucket = lc.abs.key_bucket(&h, h.hole(p), rng);
+                    reads += 1;
                     let mut probs: Vec<f64> = match lc.blueprint.get(bucket, &hist) {
                         Some(s) if s.len() == acts.len() => s.iter().map(|&x| x as f64).collect(),
-                        _ => vec![1.0 / acts.len() as f64; acts.len()],
+                        _ => {
+                            unseen += 1;
+                            vec![1.0 / acts.len() as f64; acts.len()]
+                        }
                     };
                     apply_bias(&mut probs, &acts, biases[p]);
                     acts[sample_index(&probs, rng)]
@@ -1404,6 +1412,9 @@ impl Trainer {
                 hist.push(TOKEN_STREET_SEP);
             }
         }
+        // Counted once a rollout, so the search's threads don't contend on every read.
+        self.leaf_reads[0].fetch_add(reads, Ordering::Relaxed);
+        self.leaf_reads[1].fetch_add(unseen, Ordering::Relaxed);
         h.utilities()[traverser] as f64
     }
 
@@ -1437,6 +1448,12 @@ impl Trainer {
     /// updated outside a traversal against the model).
     pub fn preflop_visits(&self) -> Vec<(Vec<u8>, [u64; 2])> {
         self.preflop_visits.as_ref().map_or_else(Vec::new, |m| m.iter().map(|e| (e.key().clone(), *e.value())).collect())
+    }
+
+    /// The leaf rollouts' blueprint reads so far, and how many found no strategy for their spot (an infoset the
+    /// blueprint never trained, or one with another menu) and played it uniformly at random.
+    pub fn leaf_reads(&self) -> (u64, u64) {
+        (self.leaf_reads[0].load(Ordering::Relaxed), self.leaf_reads[1].load(Ordering::Relaxed))
     }
 
     /// Snapshot mode: add every postflop infoset's current regret-matching
@@ -2183,6 +2200,32 @@ mod tests {
         assert_eq!(solver.blueprint_hist(&leaf, &pot).as_ref(), pot.as_slice());
         let same_menu = Trainer::new(bp_abs.clone(), TrainConfig::default());
         assert!(matches!(same_menu.blueprint_hist(&leaf, &overbet), Cow::Borrowed(_)));
+    }
+
+    /// A leaf rollout counts each blueprint read, and as unseen the reads that found no strategy and played uniformly:
+    /// all of them against an empty blueprint, few against one trained on the same game.
+    #[test]
+    fn leaf_rollouts_count_the_blueprint_reads_that_found_no_strategy() {
+        let trained = push_fold_trainer();
+        trained.run(20_000, &|_| {});
+        let abs = trained.abs.clone();
+        let reads_against = |blueprint: Blueprint| {
+            let leaf = LeafCfg { blueprint: Arc::new(blueprint), abs: abs.clone(), limit: Street::Flop, root: None };
+            let solver = Trainer::new(abs.clone(), trained.cfg.clone());
+            let mut rng = SmallRng::seed_from_u64(7);
+            for _ in 0..500 {
+                let mut deck = fresh_deck();
+                deck.shuffle(&mut rng);
+                let h = Hand::new(&trained.cfg.hand, 0, deck);
+                solver.leaf_rollout(&h, &[], &[0; MAX_PLAYERS], 0, &leaf, None, &mut rng);
+            }
+            solver.leaf_reads()
+        };
+        let (reads, unseen) = reads_against(Trainer::new(abs.clone(), trained.cfg.clone()).to_blueprint());
+        assert!(reads >= 500, "every rollout reads the blueprint at least once, got {reads}");
+        assert_eq!(unseen, reads, "an empty blueprint has no strategy anywhere");
+        let (reads, unseen) = reads_against(trained.to_blueprint());
+        assert!(reads >= 500 && (unseen as f64) < 0.05 * reads as f64, "{unseen} of {reads} reads unseen");
     }
 
     /// Spine bookkeeping: a node is on the spine only while the history
