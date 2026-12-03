@@ -35,8 +35,11 @@ use std::sync::OnceLock;
 /// Bigger bets of the bot are faced as anyone else's: 84 decisions cannot tell both how often and with what players
 /// call them. Raise thresholds below zero let a strong hand
 /// raise only when its read strays low. The trainer (`train --rnr-model brasa`) and the server's simulator play the
-/// same model through [`intent`]; `BRASA_MODEL`, a JSON file of this shape, replaces the defaults in both.
+/// same model through [`intent`]; `BRASA_MODEL`, a JSON file of this shape, replaces the defaults in both. A file
+/// with a field this code does not know is refused: a binary older than a model's fields would otherwise play it
+/// without them under the same file hash (m19c's `facing_noise_mw` and `facing_table_at_bet_from`, 2026-12-03).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Model {
     /// Unopened: (open, open or limp), as shares of hands.
     pub unopened: (f64, f64),
@@ -934,6 +937,15 @@ mod tests {
         // without thresholds of its own, the raise is faced as any bet
         let without = Model { facing_reraised: None, ..m };
         assert_eq!(goes_on(&without, &reraised), 0);
+    }
+
+    #[test]
+    fn a_model_file_with_a_field_this_code_does_not_know_is_refused() {
+        let mut json = serde_json::to_value(Model::default()).expect("serializes");
+        assert!(serde_json::from_value::<Model>(json.clone()).is_ok());
+        json["facing_noise_later"] = serde_json::json!([0.1, 0.1, 0.1, 0.1, 0.1, 0.1]);
+        let refused = serde_json::from_value::<Model>(json).expect_err("an unknown field is refused");
+        assert!(refused.to_string().contains("facing_noise_later"), "{refused}");
     }
 
     #[test]
