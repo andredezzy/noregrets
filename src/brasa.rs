@@ -111,6 +111,16 @@ pub struct Model {
     /// twice as often: on the next day's hands the split read actions 456 nats better [310, 653] than one table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing_raise_invested: Option<[[(f64, f64); 6]; 2]>,
+    /// The share of preflop decisions read at random: the hole's rank is replaced by a uniform draw, without noise.
+    /// Live, players continuing our preflop jams held more of the top 2% of holes AND more of the bottom 65% than any
+    /// single read noise gives (2026-12-03): most read their hole closely, some play any two. 0 keeps the models
+    /// before it as they were, the random draws included.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub preflop_guess: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// Preflop, whether `p` put chips in by choice on the street: a limp, a call or a raise. The blinds' posts are not
@@ -188,6 +198,7 @@ impl Default for Model {
             short_shove: short_shove_default(),
             size_before_calls: false,
             facing_raise_invested: None,
+            preflop_guess: 0.0,
         }
     }
 }
@@ -474,7 +485,11 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let p = h.to_act();
     let bb = h.big_blind();
     if h.street() == Street::Preflop {
-        let r = read(preflop_rank(h.hole(p)), m.preflop_noise, rng);
+        let r = if m.preflop_guess > 0.0 && rng.random::<f64>() < m.preflop_guess {
+            rng.random::<f64>()
+        } else {
+            read(preflop_rank(h.hole(p)), m.preflop_noise, rng)
+        };
         if h.can_check() {
             return if r < m.bb_raise {
                 Intent::RaiseTo(OPEN_BB[rng.random_range(0..OPEN_BB.len())] * bb + h.current_bet())
@@ -781,6 +796,28 @@ mod tests {
         let posted = preflop_after(&[Fold, Fold, Fold, RaiseTo(300)]);
         assert!(!invested_preflop(&posted, 4) && posted.to_act() == 4);
         assert!(serde_json::to_value(Model::default()).expect("serializes").get("facing_raise_invested").is_none());
+    }
+
+    #[test]
+    fn a_share_of_preflop_players_read_their_hole_at_random_when_the_model_says_so() {
+        // seat 0, first to act, holds aces: a close read never folds them unopened; at random they fold as any hand
+        let cfg = HandConfig { num_players: 6, stack: 10_000, ..HandConfig::default() };
+        let cards = parse_cards("As Ah").expect("cards parse");
+        let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+        deck.insert(0, cards[0]);
+        deck.insert(1, cards[1]);
+        let h = Hand::new(&cfg, 3, deck.try_into().expect("52 cards"));
+        assert_eq!(h.to_act(), 0);
+        let close = Model { preflop_noise: 0.01, unopened: (0.1, 0.3), ..Model::default() };
+        let random = Model { preflop_guess: 0.5, ..close.clone() };
+        let folds = |m: &Model| {
+            let mut rng = SmallRng::seed_from_u64(11);
+            (0..20_000).filter(|_| intent_by(m, &h, NO_BOT, &mut rng) == Intent::Fold).count() as f64 / 20_000.0
+        };
+        assert_eq!(folds(&close), 0.0);
+        let f = folds(&random);
+        assert!((f - 0.5 * 0.7).abs() < 0.015, "aces fold {f}, a random read folds 70% of the time");
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("preflop_guess").is_none());
     }
 
     #[test]
