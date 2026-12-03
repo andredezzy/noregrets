@@ -70,6 +70,13 @@ pub struct Model {
     /// search jammed one pair into three players for fold equity no table gives (2026-12-03 sims).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing_noise_mw: Option<[f64; 6]>,
+    /// From this size faced on, a player reads a bet by the players in when it was made, not by those left at its
+    /// turn: the last of three facing it after the other folded uses the multiway thresholds and noise. None reads
+    /// every bet by the players left. Live, such last facers continued our and everyone's 3+ pot bets 15% of 2,692
+    /// times, as the first of three or more (17%, 5,435), not as a heads-up player (21%, 2,580): read heads-up with
+    /// m19b's noise, they folded every one-pair jam into three in the sims (2026-12-03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_table_at_bet_from: Option<usize>,
     /// A postflop read is the hand's rank raised to this power before its noise: below 1, the strongest hands' reads
     /// spread apart and the middling ones' crowd together, as if a player knew a monster but not a medium hand.
     pub postflop_power: f64,
@@ -150,6 +157,7 @@ impl Default for Model {
             unbet_noise: 0.3,
             facing_noise: [0.2, 0.2, 0.2, 0.2, 0.05, 0.05],
             facing_noise_mw: None,
+            facing_table_at_bet_from: None,
             postflop_power: 0.7,
             facing_guess: [0.2, 0.2, 0.1, 0.1, 0.05, 0.02],
             range_from: 2,
@@ -510,6 +518,10 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         _ if h.aggressor() == Some(bot) => &m.facing_bot,
         _ => &m.facing,
     };
+    let table = match m.facing_table_at_bet_from {
+        Some(from) if size >= from => usize::from(h.live_at_bet() > 2),
+        _ => table,
+    };
     let (raise, cont) = facing[table][st][size];
     let guess = rng.random::<f64>() < m.facing_guess[size];
     let r = if guess {
@@ -825,6 +837,50 @@ mod tests {
         h.apply(PlayerAction::CheckCall);
         assert_eq!(h.to_act(), 0);
         h
+    }
+
+    /// A three-handed flop K-9-2 (pot 300) where the small blind bets `bet` and the big blind folds: the button, with
+    /// `hole`, faces it alone, two players left of the three it was bet into.
+    fn facing_flop_bet_after_a_fold(hole: &str, bet: u32) -> Hand {
+        let cards = parse_cards(&format!("{hole} Ah Qh Jd Td Kc 9c 2d")).expect("cards parse");
+        let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+        for (i, &c) in cards.iter().enumerate() {
+            deck.insert(i, c);
+        }
+        let deck: [u8; 52] = deck.try_into().expect("52 cards");
+        let cfg = HandConfig { num_players: 3, stack: 100_000, ..HandConfig::default() };
+        let mut h = Hand::new(&cfg, 0, deck);
+        for _ in 0..3 {
+            h.apply(PlayerAction::CheckCall);
+        }
+        assert_eq!(h.live_at_bet(), 0);
+        h.apply(PlayerAction::RaiseTo(bet));
+        h.apply(PlayerAction::Fold);
+        assert_eq!((h.to_act(), h.live_count(), h.live_at_bet()), (0, 2, 3));
+        h
+    }
+
+    #[test]
+    fn the_last_of_three_facing_a_big_bet_after_a_fold_reads_it_multiway_when_the_model_says_so() {
+        // Heads-up thresholds continue every 3-6 pot flop bet, multiway ones none. A 4-pot bet (1200 into 300) into
+        // three, the big blind folding: by the players left the button reads it heads-up, by those it was bet into
+        // multiway. Smaller sizes stay by the players left.
+        let mut quiet = Model { facing_noise: [0.0; 6], facing_guess: [0.0; 6], ..Model::default() };
+        quiet.facing[0][0][4] = (-1.0, 2.0);
+        quiet.facing[1][0][4] = (-1.0, -1.0);
+        quiet.facing[0][0][1] = (-1.0, 2.0);
+        quiet.facing[1][0][1] = (-1.0, -1.0);
+        let at_bet = Model { facing_table_at_bet_from: Some(4), ..quiet.clone() };
+        let big = facing_flop_bet_after_a_fold("7s 3h", 1200);
+        assert_eq!(continue_share(&quiet, &big, 500), 1.0);
+        assert_eq!(continue_share(&at_bet, &big, 500), 0.0);
+        let small = facing_flop_bet_after_a_fold("7s 3h", 200);
+        assert_eq!(continue_share(&at_bet, &small, 500), 1.0);
+        // A new street starts with no bet made.
+        let mut called = big.clone();
+        called.apply(PlayerAction::CheckCall);
+        assert_eq!((called.street(), called.live_at_bet()), (Street::Turn, 0));
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("facing_table_at_bet_from").is_none());
     }
 
     #[test]
