@@ -159,6 +159,10 @@ pub struct SearchParams {
     /// The Brasa model the search's opponents play in its model share (`model_p`): None the one in play
     /// (`brasa::model`), else this one, a server's second model that a request names.
     pub brasa: Option<&'static crate::brasa::Model>,
+    /// With the opponents wholly the model (`model_p` 1), heads-up turns and rivers play the hero's exact best response
+    /// to it (`model_br`): every opponent hole and card to come enumerated, the hero's own hand rather than its bucket,
+    /// instead of the sampled resolve. Off = the resolve.
+    pub exact_model: bool,
 }
 
 /// How an MCCFR resolve keeps its regrets. Floored at zero (CFR+), an action that loses in almost every sample regains
@@ -188,6 +192,8 @@ pub enum SearchSource {
     Turn,
     FlopNet,
     Resolve,
+    /// The hero's exact best response to the Brasa model, heads-up on the turn or the river (`model_br`).
+    ExactModel,
 }
 
 /// What a resolve did for one decision, measured rather than budgeted: under a
@@ -232,6 +238,7 @@ impl Default for SearchParams {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            exact_model: false,
         }
     }
 }
@@ -459,6 +466,22 @@ impl Policy {
             return blueprint(rng);
         }
         let model = params.model_p.is_some();
+        // Heads-up turns and rivers against the model alone: its exact best response instead of the sampled resolve,
+        // which plays the hero's bucket rather than its hand.
+        let whole_model = params.model_p.is_some_and(|p| p >= 1.0);
+        if whole_model && params.exact_model && real.live_count() == 2 && matches!(real.street(), Street::Turn | Street::River) {
+            if let Some(tr) = tracker {
+                let hero = real.to_act();
+                if let Some(villain) = (0..real.num_players()).find(|&p| p != hero && !real.folded(p)) {
+                    let menu = params.menu.unwrap_or(self.abs.cfg.menu);
+                    let abs = if menu == self.abs.cfg.menu { self.abs.clone() } else { Arc::new(self.abs.with_menu(menu)) };
+                    let m = params.brasa.unwrap_or_else(crate::brasa::model);
+                    if let Some(br) = crate::model_br::best_response(real, &abs, m, tr.seat_weights(villain)) {
+                        return solved(br.acts, br.probs, SearchSource::ExactModel);
+                    }
+                }
+            }
+        }
         // River spots with two live players: exact range-vs-range CFR+
         // (river.rs) instead of sampled MCCFR.
         if real.street() == Street::River && real.live_count() == 2 && !model {
@@ -1019,6 +1042,7 @@ mod tests {
                 final_iteration: false,
                 regrets: Regrets::Plus,
                 brasa: None,
+                exact_model: false,
             },
             None,
             None,
@@ -1427,6 +1451,7 @@ mod tests {
                 final_iteration: false,
                 regrets: Regrets::Plus,
                 brasa: None,
+                exact_model: false,
             },
             &train_cfg,
             Some(&tracker),
@@ -1511,6 +1536,7 @@ mod tests {
                     final_iteration: false,
                     regrets: Regrets::Plus,
                     brasa: None,
+                    exact_model: false,
                 },
                 &train_cfg,
                 Some(&tracker),
@@ -1586,6 +1612,7 @@ mod tests {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            exact_model: false,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         for _ in 0..4 {
@@ -1726,6 +1753,7 @@ mod tests {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            exact_model: false,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         table.apply_abs(AbsAction::CheckCall, &abs);
@@ -1843,6 +1871,7 @@ mod tests {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            exact_model: false,
         };
         // EV of calling 800 real: .42(+900) - .58(900) = -144 < fold -100.
         let mut rng = SmallRng::seed_from_u64(9);
@@ -1939,6 +1968,7 @@ mod tests {
                 final_iteration: false,
                 regrets: Regrets::Plus,
                 brasa: None,
+                exact_model: false,
             },
             Some(&tracker),
             Some(LeafCfg {
