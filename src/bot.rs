@@ -159,6 +159,13 @@ pub struct SearchParams {
     /// The Brasa model the search's opponents play in its model share (`model_p`): None the one in play
     /// (`brasa::model`), else this one, a server's second model that a request names.
     pub brasa: Option<&'static crate::brasa::Model>,
+    /// Preflop decisions run the MCCFR resolve, depth-limited at the end of preflop (the flop on is valued by
+    /// blueprint rollouts over the four continuation strategies, `cfr::LeafCfg`), instead of acting from the
+    /// blueprint. Off = the blueprint plays preflop. The blueprint's preflop average keeps a little mass on the
+    /// all-in for hands that never jam, and its spots junk hands reach only by that mass were barely trained: live,
+    /// 47% of our 40 bb+ preflop jams held hands outside QQ+/88-JJ/AK/AQ/AJs/KQs, -8.6 bb/100 by equity
+    /// (69,630 hands, 2026-11-26 to 12-03).
+    pub preflop_resolve: bool,
 }
 
 /// How an MCCFR resolve keeps its regrets. Floored at zero (CFR+), an action that loses in almost every sample regains
@@ -232,6 +239,7 @@ impl Default for SearchParams {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            preflop_resolve: false,
         }
     }
 }
@@ -455,7 +463,7 @@ impl Policy {
             let (a, p) = self.blueprint_dist(shadow, hist, rng);
             solved(a, p, SearchSource::Blueprint)
         };
-        if real.street() == Street::Preflop {
+        if real.street() == Street::Preflop && !params.preflop_resolve {
             return blueprint(rng);
         }
         let model = params.model_p.is_some();
@@ -500,11 +508,18 @@ impl Policy {
                 return blueprint(rng);
             }
         }
+        // Preflop and flop resolves stop at the end of their street; past an unseen flop the blueprint has nothing to
+        // roll out, so that resolve and the later streets' play to the end of the hand.
         let leaf = || {
-            (real.street() == Street::Flop && !unseen).then(|| LeafCfg {
+            let limit = match real.street() {
+                Street::Preflop => Street::Preflop,
+                Street::Flop if !unseen => Street::Flop,
+                _ => return None,
+            };
+            Some(LeafCfg {
                 blueprint: self.blueprint.clone(),
                 abs: self.abs.clone(),
-                limit: Street::Flop,
+                limit,
                 root: None,
             })
         };
