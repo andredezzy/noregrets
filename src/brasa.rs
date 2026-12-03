@@ -65,6 +65,11 @@ pub struct Model {
     pub preflop_noise: f64,
     pub unbet_noise: f64,
     pub facing_noise: [f64; 6],
+    /// The same facing each size with three or more players in; None reads them as heads-up (`facing_noise`). m18's
+    /// noise of 0.3 facing 3+ pots fit live but, multiway, had every player fold strong hands now and then, so the
+    /// search jammed one pair into three players for fold equity no table gives (2026-12-03 sims).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_noise_mw: Option<[f64; 6]>,
     /// A postflop read is the hand's rank raised to this power before its noise: below 1, the strongest hands' reads
     /// spread apart and the middling ones' crowd together, as if a player knew a monster but not a medium hand.
     pub postflop_power: f64,
@@ -144,6 +149,7 @@ impl Default for Model {
             preflop_noise: 0.08,
             unbet_noise: 0.3,
             facing_noise: [0.2, 0.2, 0.2, 0.2, 0.05, 0.05],
+            facing_noise_mw: None,
             postflop_power: 0.7,
             facing_guess: [0.2, 0.2, 0.1, 0.1, 0.05, 0.02],
             range_from: 2,
@@ -510,7 +516,11 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         rng.random::<f64>()
     } else {
         let strength = if size >= m.range_from { postflop_rank_vs_pairs } else { postflop_rank };
-        read(strength(h.hole(p), h.board(), rng).max(0.0).powf(m.postflop_power), m.facing_noise[size], rng)
+        let noise = match m.facing_noise_mw {
+            Some(mw) if table == 1 => mw[size],
+            _ => m.facing_noise[size],
+        };
+        read(strength(h.hole(p), h.board(), rng).max(0.0).powf(m.postflop_power), noise, rng)
     };
     if r >= cont {
         Intent::Fold
@@ -754,6 +764,21 @@ mod tests {
         assert_eq!(continue_share(&loose, &half_pot, 2000), continue_share(&quiet, &half_pot, 2000));
         let (q, l) = (continue_share(&quiet, &two_pots, 2000), continue_share(&loose, &two_pots, 2000));
         assert!(l > q + 0.1, "continues two pots read quietly {q}, loosely {l}");
+    }
+
+    #[test]
+    fn three_players_in_read_a_bet_with_the_multiway_noise_when_the_model_has_one() {
+        // 7-3 offsuit on a flop it missed, facing a big bet: read quietly, it folds. Noise of 0.6 multiway only leaves
+        // heads-up alone and has the player behind a caller continue now and then.
+        let quiet = Model { facing_noise: [0.0; 6], facing_guess: [0.0; 6], ..Model::default() };
+        let mw = Model { facing_noise_mw: Some([0.6; 6]), ..quiet.clone() };
+        let heads_up = facing_flop_bet_with("7s 3h", 800);
+        let behind = facing_flop_bet_behind_a_caller("7s 3h", 1200);
+        assert_eq!(continue_share(&mw, &heads_up, 2000), continue_share(&quiet, &heads_up, 2000));
+        let (q, l) = (continue_share(&quiet, &behind, 2000), continue_share(&mw, &behind, 2000));
+        assert!(l > q + 0.1, "continues behind a caller read quietly {q}, with multiway noise {l}");
+        // Off, the field stays out of the model's JSON.
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("facing_noise_mw").is_none());
     }
 
     #[test]
