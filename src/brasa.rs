@@ -9,10 +9,13 @@
 use crate::abstraction::{preflop_bucket, AbsAction, Abstraction};
 use crate::cards::{rank, suit, Card};
 use crate::engine::{Hand, PlayerAction, Street};
-use crate::eval::eval7;
+use crate::eval::{eval7, eval_hole_board};
+use crate::search::{all_combos, combo_index, NUM_COMBOS};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 /// The rates and read noises a Brasa player acts by. Preflop, they are moment-matched in the simulator: a simulated
@@ -290,27 +293,38 @@ pub fn preflop_rank(hole: [Card; 2]) -> f64 {
 }
 
 /// Equity of `hole` on `board` against one random hand, over `runouts` random completions.
+/// Stack-allocated; preserves the exact RNG draw sequence (used by `preflop_rank` and as the
+/// reference implementation in tests).
 fn equity_vs_random(hole: [Card; 2], board: &[Card], runouts: usize, rng: &mut SmallRng) -> f64 {
     let mut used = [false; 52];
     for &c in hole.iter().chain(board) {
         used[c as usize] = true;
     }
-    let live: Vec<Card> = (0..52u8).filter(|&c| !used[c as usize]).collect();
+    let mut live = [0 as Card; 52];
+    let mut live_len = 0usize;
+    for c in 0..52u8 {
+        if !used[c as usize] {
+            live[live_len] = c;
+            live_len += 1;
+        }
+    }
     let mut won = 0.0;
     let mut pick = [0 as Card; 7];
+    let need = 2 + 5 - board.len();
     for _ in 0..runouts {
-        let need = 2 + 5 - board.len();
-        let mut drawn: Vec<Card> = Vec::with_capacity(need);
-        while drawn.len() < need {
-            let c = live[rng.random_range(0..live.len())];
-            if !drawn.contains(&c) {
-                drawn.push(c);
+        let mut drawn = [0 as Card; 7];
+        let mut dlen = 0usize;
+        while dlen < need {
+            let c = live[rng.random_range(0..live_len)];
+            if !drawn[..dlen].contains(&c) {
+                drawn[dlen] = c;
+                dlen += 1;
             }
         }
         let opp = [drawn[0], drawn[1]];
         let mut full = [0 as Card; 5];
         full[..board.len()].copy_from_slice(board);
-        full[board.len()..].copy_from_slice(&drawn[2..]);
+        full[board.len()..].copy_from_slice(&drawn[2..need]);
         pick[..5].copy_from_slice(&full);
         pick[5..].copy_from_slice(&hole);
         let ours = eval7(&pick);
@@ -331,9 +345,439 @@ pub fn read(rank: f64, noise: f64, rng: &mut SmallRng) -> f64 {
     rank + noise * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
 }
 
-/// A postflop hand's strength as a rank: 1 minus its equity against one random hand, over a few
-/// random completions.
+/// Exact single-rollout showdown probabilities for one hole combo on a fixed board.
+#[derive(Clone, Copy, Default)]
+struct ComboStrength {
+    /// Exact P(ours > opp) against a uniform non-overlapping opponent hand and runout.
+    w_any: f32,
+    /// Exact P(ours >= opp) = w_any + t_any against any hand.
+    wt_any: f32,
+    /// Exact P(ours > opp | makes_a_pair(opp, board)).
+    w_pair: f32,
+    /// Exact P(ours >= opp | makes_a_pair(opp, board)).
+    wt_pair: f32,
+    /// Exact number of non-overlapping opponent combos satisfying `makes_a_pair(opp, board)`.
+    pair_count: u16,
+}
+
+struct BoardStrengthTable {
+    entries: Box<[ComboStrength; NUM_COMBOS]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SweepAcc {
+    w_any: u32,
+    t_any: u32,
+    w_pair: u32,
+    t_pair: u32,
+}
+
+/// Exact O(N log N) showdown sweep for all 1,081 legal combos on 5-card `board5`.
+/// `is_pair[ci]` is evaluated on the root board (flop, turn, or river), matching the exact
+/// conditioning of `postflop_rank_vs_pairs`.
+fn sweep_river_5(board5: &[Card; 5], is_pair: &[bool; NUM_COMBOS], acc: &mut [SweepAcc; NUM_COMBOS]) {
+    let combos = all_combos();
+    let mut on_board = [false; 52];
+    for &c in board5 {
+        on_board[c as usize] = true;
+    }
+    let mut active = [(0u32, 0u16); 1081];
+    let mut n_active = 0usize;
+    for (ci, c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        active[n_active] = (eval_hole_board(c, board5), ci as u16);
+        n_active += 1;
+    }
+    debug_assert_eq!(n_active, 1081);
+    active.sort_unstable_by_key(|&(v, _)| v);
+
+    let mut below_total = 0u32;
+    let mut card_below = [0u32; 52];
+    let mut pair_below_total = 0u32;
+    let mut pair_card_below = [0u32; 52];
+
+    let mut card_group = [0u32; 52];
+    let mut pair_card_group = [0u32; 52];
+
+    let mut g_lo = 0usize;
+    while g_lo < n_active {
+        let val = active[g_lo].0;
+        let mut g_hi = g_lo + 1;
+        while g_hi < n_active && active[g_hi].0 == val {
+            g_hi += 1;
+        }
+        let group_total = (g_hi - g_lo) as u32;
+        let mut pair_group_total = 0u32;
+        for &(_, ci_u16) in &active[g_lo..g_hi] {
+            let ci = ci_u16 as usize;
+            let c = combos[ci];
+            card_group[c[0] as usize] += 1;
+            card_group[c[1] as usize] += 1;
+            if is_pair[ci] {
+                pair_group_total += 1;
+                pair_card_group[c[0] as usize] += 1;
+                pair_card_group[c[1] as usize] += 1;
+            }
+        }
+        for &(_, ci_u16) in &active[g_lo..g_hi] {
+            let ci = ci_u16 as usize;
+            let c = combos[ci];
+            let (c0, c1) = (c[0] as usize, c[1] as usize);
+            let a = &mut acc[ci];
+            a.w_any += below_total - card_below[c0] - card_below[c1];
+            a.t_any += group_total + 1 - card_group[c0] - card_group[c1];
+            a.w_pair += pair_below_total - pair_card_below[c0] - pair_card_below[c1];
+            a.t_pair += pair_group_total + u32::from(is_pair[ci]) - pair_card_group[c0] - pair_card_group[c1];
+        }
+        below_total += group_total;
+        pair_below_total += pair_group_total;
+        for &(_, ci_u16) in &active[g_lo..g_hi] {
+            let ci = ci_u16 as usize;
+            let c = combos[ci];
+            let (c0, c1) = (c[0] as usize, c[1] as usize);
+            card_below[c0] += 1;
+            card_below[c1] += 1;
+            card_group[c0] = 0;
+            card_group[c1] = 0;
+            if is_pair[ci] {
+                pair_card_below[c0] += 1;
+                pair_card_below[c1] += 1;
+                pair_card_group[c0] = 0;
+                pair_card_group[c1] = 0;
+            }
+        }
+        g_lo = g_hi;
+    }
+}
+
+fn root_pair_info(board: &[Card]) -> ([bool; NUM_COMBOS], [u16; NUM_COMBOS]) {
+    let combos = all_combos();
+    let mut on_board = [false; 52];
+    for &c in board {
+        on_board[c as usize] = true;
+    }
+    let board_cat = category(board);
+    let mut is_pair = [false; NUM_COMBOS];
+    let mut pair_total = 0u16;
+    let mut pair_card = [0u16; 52];
+    for (ci, &c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        if makes_a_pair_with_cat(c, board, board_cat) {
+            is_pair[ci] = true;
+            pair_total += 1;
+            pair_card[c[0] as usize] += 1;
+            pair_card[c[1] as usize] += 1;
+        }
+    }
+    let mut pair_count = [0u16; NUM_COMBOS];
+    for (ci, &c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        pair_count[ci] = pair_total + u16::from(is_pair[ci]) - pair_card[c[0] as usize] - pair_card[c[1] as usize];
+    }
+    (is_pair, pair_count)
+}
+
+fn finalize_table(
+    acc: &[SweepAcc; NUM_COMBOS],
+    pair_count: &[u16; NUM_COMBOS],
+    any_denom: f64,
+    pair_runouts_per_opp: f64,
+) -> BoardStrengthTable {
+    let mut entries = Box::new([ComboStrength::default(); NUM_COMBOS]);
+    for ci in 0..NUM_COMBOS {
+        let a = acc[ci];
+        let pc = pair_count[ci];
+        let w_any = (f64::from(a.w_any) / any_denom) as f32;
+        let wt_any = (f64::from(a.w_any + a.t_any) / any_denom).min(1.0) as f32;
+        let (w_pair, wt_pair) = if pc > 0 {
+            let pd = f64::from(pc) * pair_runouts_per_opp;
+            ((f64::from(a.w_pair) / pd) as f32, (f64::from(a.w_pair + a.t_pair) / pd).min(1.0) as f32)
+        } else {
+            (w_any, wt_any)
+        };
+        entries[ci] = ComboStrength { w_any, wt_any: wt_any.max(w_any), w_pair, wt_pair: wt_pair.max(w_pair), pair_count: pc };
+    }
+    BoardStrengthTable { entries }
+}
+
+fn build_river_strength_table(board5: &[Card; 5]) -> BoardStrengthTable {
+    let (is_pair, pair_count) = root_pair_info(board5);
+    let mut acc = [SweepAcc::default(); NUM_COMBOS];
+    sweep_river_5(board5, &is_pair, &mut acc);
+    // C(45, 2) = 990 non-overlapping opponent combos, 1 runout.
+    finalize_table(&acc, &pair_count, 990.0, 1.0)
+}
+
+fn build_turn_strength_table(board4: &[Card; 4], parallel: bool) -> BoardStrengthTable {
+    let (is_pair, pair_count) = root_pair_info(board4);
+    let mut on_board = [false; 52];
+    for &c in board4 {
+        on_board[c as usize] = true;
+    }
+    let mut rem = [0 as Card; 48];
+    let mut n = 0;
+    for c in 0..52u8 {
+        if !on_board[c as usize] {
+            rem[n] = c;
+            n += 1;
+        }
+    }
+    debug_assert_eq!(n, 48);
+    let acc = if parallel {
+        rem.par_iter()
+            .fold(
+                || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                |mut local, &r| {
+                    let b5 = [board4[0], board4[1], board4[2], board4[3], r];
+                    sweep_river_5(&b5, &is_pair, &mut local);
+                    local
+                },
+            )
+            .reduce(
+                || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                |mut a, b| {
+                    for i in 0..NUM_COMBOS {
+                        a[i].w_any += b[i].w_any;
+                        a[i].t_any += b[i].t_any;
+                        a[i].w_pair += b[i].w_pair;
+                        a[i].t_pair += b[i].t_pair;
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut local = Box::new([SweepAcc::default(); NUM_COMBOS]);
+        for &r in &rem {
+            let b5 = [board4[0], board4[1], board4[2], board4[3], r];
+            sweep_river_5(&b5, &is_pair, &mut local);
+        }
+        local
+    };
+    // 46 river cards avoid hole * 990 opponent combos = 45,540; 44 river cards avoid hole U opp.
+    finalize_table(&acc, &pair_count, 45_540.0, 44.0)
+}
+
+fn build_flop_strength_table(board3: &[Card; 3], parallel: bool) -> BoardStrengthTable {
+    let (is_pair, pair_count) = root_pair_info(board3);
+    let mut on_board = [false; 52];
+    for &c in board3 {
+        on_board[c as usize] = true;
+    }
+    let mut rem = [0 as Card; 49];
+    let mut n = 0;
+    for c in 0..52u8 {
+        if !on_board[c as usize] {
+            rem[n] = c;
+            n += 1;
+        }
+    }
+    debug_assert_eq!(n, 49);
+    let acc = if parallel {
+        (0..49usize)
+            .into_par_iter()
+            .fold(
+                || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                |mut local, i| {
+                    let t = rem[i];
+                    for &r in &rem[i + 1..] {
+                        let b5 = [board3[0], board3[1], board3[2], t, r];
+                        sweep_river_5(&b5, &is_pair, &mut local);
+                    }
+                    local
+                },
+            )
+            .reduce(
+                || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                |mut a, b| {
+                    for i in 0..NUM_COMBOS {
+                        a[i].w_any += b[i].w_any;
+                        a[i].t_any += b[i].t_any;
+                        a[i].w_pair += b[i].w_pair;
+                        a[i].t_pair += b[i].t_pair;
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut local = Box::new([SweepAcc::default(); NUM_COMBOS]);
+        for i in 0..49usize {
+            let t = rem[i];
+            for &r in &rem[i + 1..] {
+                let b5 = [board3[0], board3[1], board3[2], t, r];
+                sweep_river_5(&b5, &is_pair, &mut local);
+            }
+        }
+        local
+    };
+    // C(47,2)=1081 opponent combos * C(45,2)=990 unordered (t,r) pairs = 1,070,190; 990 pairs avoid hole U opp.
+    finalize_table(&acc, &pair_count, 1_070_190.0, 990.0)
+}
+
+/// Per-resolve exact board strength cache rooted at one postflop board.
+///
+/// Direct O(1) array indexing by dealt turn/river card with zero global locks, zero hashing, zero
+/// suit canonicalization on lookup, and zero eviction thrashing across concurrent resolves or sims.
+/// Freed immediately when the resolve returns.
+pub struct SubgameBoardCache {
+    inner: SubgameCacheInner,
+}
+
+enum SubgameCacheInner {
+    River {
+        board: [Card; 5],
+        table: Box<BoardStrengthTable>,
+    },
+    Turn {
+        board4: [Card; 4],
+        turn_table: Box<BoardStrengthTable>,
+        rivers: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+    },
+    Flop {
+        board3: [Card; 3],
+        flop_table: Box<BoardStrengthTable>,
+        turns: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+        rivers: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+    },
+}
+
+impl SubgameBoardCache {
+    /// Build a cache rooted at `root_board` (flop, turn, or river), pre-warming the root board
+    /// table (in parallel when `parallel` is true). Returns `None` for preflop boards.
+    pub fn new(root_board: &[Card], parallel: bool) -> Option<Self> {
+        let inner = match root_board.len() {
+            5 => {
+                let board = [root_board[0], root_board[1], root_board[2], root_board[3], root_board[4]];
+                SubgameCacheInner::River {
+                    board,
+                    table: Box::new(build_river_strength_table(&board)),
+                }
+            }
+            4 => {
+                let board4 = [root_board[0], root_board[1], root_board[2], root_board[3]];
+                let turn_table = Box::new(build_turn_strength_table(&board4, parallel));
+                let rivers = (0..52).map(|_| OnceLock::new()).collect();
+                SubgameCacheInner::Turn { board4, turn_table, rivers }
+            }
+            3 => {
+                let board3 = [root_board[0], root_board[1], root_board[2]];
+                let flop_table = Box::new(build_flop_strength_table(&board3, parallel));
+                let turns = (0..52).map(|_| OnceLock::new()).collect();
+                let rivers = (0..NUM_COMBOS).map(|_| OnceLock::new()).collect();
+                SubgameCacheInner::Flop { board3, flop_table, turns, rivers }
+            }
+            _ => return None,
+        };
+        Some(SubgameBoardCache { inner })
+    }
+
+    #[inline]
+    fn lookup(&self, hole: [Card; 2], board: &[Card]) -> Option<ComboStrength> {
+        let ci = combo_index(hole[0], hole[1]);
+        match &self.inner {
+            SubgameCacheInner::River { board: b5, table } => {
+                (board.len() == 5 && board == b5).then(|| table.entries[ci])
+            }
+            SubgameCacheInner::Turn { board4, turn_table, rivers } => match board.len() {
+                4 if board == board4 => Some(turn_table.entries[ci]),
+                5 if &board[..4] == board4 => {
+                    let r = board[4];
+                    let tbl = rivers[r as usize].get_or_init(|| {
+                        let b5 = [board4[0], board4[1], board4[2], board4[3], r];
+                        Box::new(build_river_strength_table(&b5))
+                    });
+                    Some(tbl.entries[ci])
+                }
+                _ => None,
+            },
+            SubgameCacheInner::Flop { board3, flop_table, turns, rivers } => match board.len() {
+                3 if board == board3 => Some(flop_table.entries[ci]),
+                4 if &board[..3] == board3 => {
+                    let t = board[3];
+                    let tbl = turns[t as usize].get_or_init(|| {
+                        let b4 = [board3[0], board3[1], board3[2], t];
+                        Box::new(build_turn_strength_table(&b4, false))
+                    });
+                    Some(tbl.entries[ci])
+                }
+                5 if &board[..3] == board3 => {
+                    let tr = combo_index(board[3], board[4]);
+                    let tbl = rivers[tr].get_or_init(|| {
+                        let b5 = [board3[0], board3[1], board3[2], board[3], board[4]];
+                        Box::new(build_river_strength_table(&b5))
+                    });
+                    Some(tbl.entries[ci])
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_SUBGAME: Cell<*const SubgameBoardCache> = const { Cell::new(std::ptr::null()) };
+}
+
+struct ActiveSubgameGuard {
+    prev: *const SubgameBoardCache,
+}
+
+impl Drop for ActiveSubgameGuard {
+    fn drop(&mut self) {
+        ACTIVE_SUBGAME.with(|c| c.set(self.prev));
+    }
+}
+
+/// Bind `cache` on the current thread for the duration of `f` (panic-safe RAII guard).
+#[inline]
+pub fn with_subgame_cache<R>(cache: Option<&SubgameBoardCache>, f: impl FnOnce() -> R) -> R {
+    let ptr = cache.map_or(std::ptr::null(), |c| c as *const SubgameBoardCache);
+    let prev = ACTIVE_SUBGAME.with(|c| c.replace(ptr));
+    let _guard = ActiveSubgameGuard { prev };
+    f()
+}
+
+#[inline]
+fn active_board_strength(hole: [Card; 2], board: &[Card]) -> Option<ComboStrength> {
+    ACTIVE_SUBGAME.with(|cell| {
+        let ptr = cell.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `with_subgame_cache` binds a live `&SubgameBoardCache` for the exact dynamic
+        // scope of its closure and restores the previous pointer on drop (even during unwind).
+        unsafe { (*ptr).lookup(hole, board) }
+    })
+}
+
+#[inline]
+fn sample_trinomial(w: f32, wt: f32, rng: &mut SmallRng) -> f64 {
+    let mut won = 0.0f64;
+    for _ in 0..STRENGTH_RUNOUTS {
+        let u: f32 = rng.random();
+        if u < w {
+            won += 1.0;
+        } else if u < wt {
+            won += 0.5;
+        }
+    }
+    1.0 - won / STRENGTH_RUNOUTS as f64
+}
+
+/// A postflop hand's strength as a rank: 1 minus its equity against one random hand, over
+/// [`STRENGTH_RUNOUTS`] i.i.d. completions (sampled from the exact per-board showdown table inside
+/// a subgame resolve, or direct stack-only MC for one-off calls outside a resolve).
 pub fn postflop_rank(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
+    if (3..=5).contains(&board.len()) {
+        if let Some(entry) = active_board_strength(hole, board) {
+            return sample_trinomial(entry.w_any, entry.wt_any, rng);
+        }
+    }
     1.0 - equity_vs_random(hole, board, STRENGTH_RUNOUTS, rng)
 }
 
@@ -367,14 +811,13 @@ fn category(cards: &[Card]) -> u32 {
     }
 }
 
-/// Whether `hole` makes a pair or better of its own on `board`: the board's own pairs, trips, straight or flush don't
-/// count.
-fn makes_a_pair(hole: [Card; 2], board: &[Card]) -> bool {
+/// Whether `hole` makes a pair or better of its own on `board`, given precomputed `board_cat = category(board)`.
+#[inline]
+fn makes_a_pair_with_cat(hole: [Card; 2], board: &[Card], board_cat: u32) -> bool {
     let mut all = [0 as Card; 7];
     all[..board.len()].copy_from_slice(board);
     all[board.len()..board.len() + 2].copy_from_slice(&hole);
     let cat = category(&all[..board.len() + 2]);
-    let board_cat = category(board);
     let pocket = rank(hole[0]) == rank(hole[1]);
     let hits = hole.iter().any(|&c| board.iter().any(|&b| rank(b) == rank(c)));
     match cat {
@@ -385,32 +828,47 @@ fn makes_a_pair(hole: [Card; 2], board: &[Card]) -> bool {
     }
 }
 
+/// Whether `hole` makes a pair or better of its own on `board`: the board's own pairs, trips, straight or flush don't
+/// count.
+#[cfg(test)]
+fn makes_a_pair(hole: [Card; 2], board: &[Card]) -> bool {
+    makes_a_pair_with_cat(hole, board, category(board))
+}
+
 /// Random holes drawn for one that makes a pair before [`postflop_rank_vs_pairs`] gives up on the board.
 const PAIR_DRAWS: usize = 400;
 
-/// [`postflop_rank`] against a hand that makes a pair or better on the board instead of any hand; against any hand
-/// on a board where hardly any does (a straight or flush on the board that few holes beat with a better category).
-pub fn postflop_rank_vs_pairs(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
+/// Direct stack-only Monte Carlo `postflop_rank_vs_pairs` for one-off calls outside a subgame resolve
+/// (and as the reference implementation in equivalence tests).
+fn postflop_rank_vs_pairs_mc(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
     let mut used = [false; 52];
     for &c in hole.iter().chain(board) {
         used[c as usize] = true;
     }
-    let live: Vec<Card> = (0..52u8).filter(|&c| !used[c as usize]).collect();
+    let mut live = [0 as Card; 52];
+    let mut live_len = 0usize;
+    for c in 0..52u8 {
+        if !used[c as usize] {
+            live[live_len] = c;
+            live_len += 1;
+        }
+    }
+    let board_cat = category(board);
     let mut won = 0.0;
     let mut pick = [0 as Card; 7];
     for _ in 0..STRENGTH_RUNOUTS {
         let drawn = (0..PAIR_DRAWS).find_map(|_| {
-            let (a, b) = (live[rng.random_range(0..live.len())], live[rng.random_range(0..live.len())]);
-            (a != b && makes_a_pair([a, b], board)).then_some([a, b])
+            let (a, b) = (live[rng.random_range(0..live_len)], live[rng.random_range(0..live_len)]);
+            (a != b && makes_a_pair_with_cat([a, b], board, board_cat)).then_some([a, b])
         });
         let Some(opp) = drawn else {
-            return postflop_rank(hole, board, rng);
+            return 1.0 - equity_vs_random(hole, board, STRENGTH_RUNOUTS, rng);
         };
         let mut full = [0 as Card; 5];
         full[..board.len()].copy_from_slice(board);
         let mut n = board.len();
         while n < 5 {
-            let c = live[rng.random_range(0..live.len())];
+            let c = live[rng.random_range(0..live_len)];
             if !opp.contains(&c) && !full[board.len()..n].contains(&c) {
                 full[n] = c;
                 n += 1;
@@ -428,6 +886,41 @@ pub fn postflop_rank_vs_pairs(hole: [Card; 2], board: &[Card], rng: &mut SmallRn
         };
     }
     1.0 - won / STRENGTH_RUNOUTS as f64
+}
+
+/// [`postflop_rank`] against a hand that makes a pair or better on the board instead of any hand; against any hand
+/// on a board where hardly any does (a straight or flush on the board that few holes beat with a better category).
+/// Uses the exact per-board showdown distribution inside a subgame resolve (matching the exact [`PAIR_DRAWS`]
+/// fallback probability) and direct stack-only MC outside a resolve.
+pub fn postflop_rank_vs_pairs(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
+    debug_assert!((3..=5).contains(&board.len()));
+    let Some(entry) = active_board_strength(hole, board) else {
+        return postflop_rank_vs_pairs_mc(hole, board, rng);
+    };
+    if entry.pair_count == 0 {
+        return sample_trinomial(entry.w_any, entry.wt_any, rng);
+    }
+    if entry.pair_count <= 48 {
+        let live_len = (52 - 2 - board.len()) as f64;
+        let q = (2.0 * f64::from(entry.pair_count)) / (live_len * live_len);
+        let p_fail = (1.0 - q).powi(PAIR_DRAWS as i32);
+        if p_fail > 1e-12 {
+            let mut won = 0.0f64;
+            for _ in 0..STRENGTH_RUNOUTS {
+                if rng.random::<f64>() < p_fail {
+                    return sample_trinomial(entry.w_any, entry.wt_any, rng);
+                }
+                let u: f32 = rng.random();
+                if u < entry.w_pair {
+                    won += 1.0;
+                } else if u < entry.wt_pair {
+                    won += 0.5;
+                }
+            }
+            return 1.0 - won / STRENGTH_RUNOUTS as f64;
+        }
+    }
+    sample_trinomial(entry.w_pair, entry.wt_pair, rng)
 }
 
 /// What a Brasa player at `h` (its seat `h.to_act()`) means to do.
@@ -575,10 +1068,22 @@ pub fn action(h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> Ab
 /// [`action`] by the rates of `m`: a server's second model, which a request names, instead of the one in play.
 pub fn action_by(m: &Model, h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> AbsAction {
     let acts = abs.abstract_actions(h);
+    action_by_acts(m, h, bot, abs, &acts, rng)
+}
+
+/// [`action_by`] when the caller already computed `acts = abs.abstract_actions(h)`.
+pub fn action_by_acts(
+    m: &Model,
+    h: &Hand,
+    bot: usize,
+    abs: &Abstraction,
+    acts: &[AbsAction],
+    rng: &mut SmallRng,
+) -> AbsAction {
     match intent_by(m, h, bot, rng) {
-        Intent::Fold => fold_or_check(h, &acts),
+        Intent::Fold => fold_or_check(h, acts),
         Intent::CheckCall => AbsAction::CheckCall,
-        Intent::RaiseTo(target) => nearest_raise(h, &acts, abs, target),
+        Intent::RaiseTo(target) => nearest_raise(h, acts, abs, target),
     }
 }
 
@@ -1005,5 +1510,172 @@ mod tests {
         let (fold, _, _) = shares(&huge, 400);
         assert!(call > 0.5, "calls a 2.5 bb raise {call}");
         assert!(fold > 0.8, "folds a 60 bb raise {fold}");
+    }
+
+    #[test]
+    fn exact_board_strength_tables_conserve_probability_and_match_suit_isomorphism() {
+        let boards = [
+            "As Js 2d",
+            "7c 9s 9c",
+            "2h 6h Th",
+            "As Js 2d 9h",
+            "2s 5s 8s Js",
+            "As Js 2d 9h 4c",
+            "7c 7d 7s 2h Kc",
+            "5s 6h 7d 8c 9s",
+            "2s 5s 8s Js Ks",
+        ];
+        let perm = [2u8, 3, 0, 1];
+        let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
+        let combos = all_combos();
+        for bstr in boards {
+            let board = parse_cards(bstr).expect("board parses");
+            let mapped_board: Vec<Card> = board.iter().map(|&c| map(c)).collect();
+            let cache = SubgameBoardCache::new(&board, true).expect("postflop cache");
+            let mapped_cache = SubgameBoardCache::new(&mapped_board, false).expect("mapped cache");
+            let mut on_board = [false; 52];
+            for &c in &board {
+                on_board[c as usize] = true;
+            }
+            for &hole in combos.iter().step_by(17) {
+                if on_board[hole[0] as usize] || on_board[hole[1] as usize] {
+                    continue;
+                }
+                let e = cache.lookup(hole, &board).expect("hit");
+                let em = mapped_cache.lookup([map(hole[0]), map(hole[1])], &mapped_board).expect("mapped hit");
+                assert!((0.0..=1.0).contains(&e.w_any) && e.w_any <= e.wt_any && e.wt_any <= 1.0);
+                assert!((0.0..=1.0).contains(&e.w_pair) && e.w_pair <= e.wt_pair && e.wt_pair <= 1.0);
+                assert_eq!(e.pair_count, em.pair_count, "board {bstr}");
+                assert!((e.w_any - em.w_any).abs() < 1e-6 && (e.wt_any - em.wt_any).abs() < 1e-6);
+                assert!((e.w_pair - em.w_pair).abs() < 1e-6 && (e.wt_pair - em.wt_pair).abs() < 1e-6);
+
+                // Brute-force pair_count verification.
+                let expected_pc = combos
+                    .iter()
+                    .filter(|c| {
+                        !on_board[c[0] as usize]
+                            && !on_board[c[1] as usize]
+                            && c[0] != hole[0]
+                            && c[0] != hole[1]
+                            && c[1] != hole[0]
+                            && c[1] != hole[1]
+                            && makes_a_pair(**c, &board)
+                    })
+                    .count();
+                assert_eq!(usize::from(e.pair_count), expected_pc, "pair_count mismatch on {bstr}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_strength_matches_over_one_million_mc_draws_across_boards() {
+        // 10 diverse spots across flop, turn, and river (including paired, monotone, trips,
+        // 5-straight where pair_count == 0, and 5-flush where pair_count is tiny and exercises
+        // the exact PAIR_DRAWS = 400 fallback probability).
+        // 8,000 calls x 16 rollouts = 128,000 single rollouts per spot x 10 spots = 1,280,000 rollouts
+        // each for `postflop_rank` and `postflop_rank_vs_pairs` (2,560,000 total MC rollouts).
+        let spots = [
+            ("Ah 3s", "As Js 2d"),
+            ("Kh 8c", "7c 9s 9c"),
+            ("Qd Jd", "2h 6h Th"),
+            ("Ah 3s", "As Js 2d 9h"),
+            ("Kc Tc", "7c 7d 2s 9s"),
+            ("As 4d", "2s 5s 8s Js"),
+            ("Ah 3s", "As Js 2d 9h 4c"),
+            ("Kd Qs", "7c 7d 7s 2h 9c"),
+            ("Ah Kd", "5s 6h 7d 8c 9s"),
+            ("As 9d", "2s 5s 8s Js Ks"),
+        ];
+        const CALLS: usize = 8_000;
+        let mut rng_mc = SmallRng::seed_from_u64(0xB1A5_A101);
+        let mut rng_fast = SmallRng::seed_from_u64(0xB1A5_A202);
+        let mut total_rollouts = 0usize;
+
+        for &(hstr, bstr) in &spots {
+            let h = parse_cards(hstr).expect("hole");
+            let hole = [h[0], h[1]];
+            let board = parse_cards(bstr).expect("board");
+            let cache = SubgameBoardCache::new(&board, false).expect("postflop cache");
+            let entry = cache.lookup(hole, &board).expect("hit");
+
+            with_subgame_cache(Some(&cache), || {
+                // 1) postflop_rank: exact vs MC reference vs fast sampler (mean & variance).
+                let mut sum_mc = 0.0;
+                let mut sq_mc = 0.0;
+                let mut sum_fast = 0.0;
+                let mut sq_fast = 0.0;
+                for _ in 0..CALLS {
+                    let x = 1.0 - equity_vs_random(hole, &board, STRENGTH_RUNOUTS, &mut rng_mc);
+                    let y = postflop_rank(hole, &board, &mut rng_fast);
+                    sum_mc += x;
+                    sq_mc += x * x;
+                    sum_fast += y;
+                    sq_fast += y * y;
+                }
+                total_rollouts += CALLS * STRENGTH_RUNOUTS;
+                let mean_mc = sum_mc / CALLS as f64;
+                let mean_fast = sum_fast / CALLS as f64;
+                let var_mc = (sq_mc / CALLS as f64 - mean_mc * mean_mc).max(1e-9);
+                let var_fast = (sq_fast / CALLS as f64 - mean_fast * mean_fast).max(1e-9);
+                let exact_any = 1.0 - (f64::from(entry.w_any) + 0.5 * f64::from(entry.wt_any - entry.w_any));
+                let se_mc = (var_mc / CALLS as f64).sqrt();
+                let se_diff = ((var_mc + var_fast) / CALLS as f64).sqrt();
+                assert!(
+                    (exact_any - mean_mc).abs() <= 4.5 * se_mc + 1e-4,
+                    "any exact vs MC on {hstr} | {bstr}: exact={exact_any:.5} mc={mean_mc:.5} se={se_mc:.5}"
+                );
+                assert!(
+                    (mean_fast - mean_mc).abs() <= 4.5 * se_diff + 1e-4,
+                    "any fast vs MC on {hstr} | {bstr}: fast={mean_fast:.5} mc={mean_mc:.5} se={se_diff:.5}"
+                );
+                assert!(
+                    (var_fast.sqrt() - var_mc.sqrt()).abs() < 0.008,
+                    "any sd mismatch on {hstr} | {bstr}: fast_sd={:.5} mc_sd={:.5}",
+                    var_fast.sqrt(),
+                    var_mc.sqrt()
+                );
+
+                // 2) postflop_rank_vs_pairs: MC reference vs fast sampler (mean & variance, including fallback).
+                let mut sum_mc_p = 0.0;
+                let mut sq_mc_p = 0.0;
+                let mut sum_fast_p = 0.0;
+                let mut sq_fast_p = 0.0;
+                for _ in 0..CALLS {
+                    let x = postflop_rank_vs_pairs_mc(hole, &board, &mut rng_mc);
+                    let y = postflop_rank_vs_pairs(hole, &board, &mut rng_fast);
+                    sum_mc_p += x;
+                    sq_mc_p += x * x;
+                    sum_fast_p += y;
+                    sq_fast_p += y * y;
+                }
+                total_rollouts += CALLS * STRENGTH_RUNOUTS;
+                let mean_mc_p = sum_mc_p / CALLS as f64;
+                let mean_fast_p = sum_fast_p / CALLS as f64;
+                let var_mc_p = (sq_mc_p / CALLS as f64 - mean_mc_p * mean_mc_p).max(1e-9);
+                let var_fast_p = (sq_fast_p / CALLS as f64 - mean_fast_p * mean_fast_p).max(1e-9);
+                let se_diff_p = ((var_mc_p + var_fast_p) / CALLS as f64).sqrt();
+                assert!(
+                    (mean_fast_p - mean_mc_p).abs() <= 4.5 * se_diff_p + 1e-4,
+                    "vs_pairs fast vs MC on {hstr} | {bstr} (pc={}): fast={mean_fast_p:.5} mc={mean_mc_p:.5} se={se_diff_p:.5}",
+                    entry.pair_count
+                );
+                assert!(
+                    (var_fast_p.sqrt() - var_mc_p.sqrt()).abs() < 0.008,
+                    "vs_pairs sd mismatch on {hstr} | {bstr} (pc={}): fast_sd={:.5} mc_sd={:.5}",
+                    entry.pair_count,
+                    var_fast_p.sqrt(),
+                    var_mc_p.sqrt()
+                );
+                if entry.pair_count > 48 {
+                    let exact_pair = 1.0 - (f64::from(entry.w_pair) + 0.5 * f64::from(entry.wt_pair - entry.w_pair));
+                    let se_mc_p = (var_mc_p / CALLS as f64).sqrt();
+                    assert!(
+                        (exact_pair - mean_mc_p).abs() <= 4.5 * se_mc_p + 1e-4,
+                        "vs_pairs exact vs MC on {hstr} | {bstr}: exact={exact_pair:.5} mc={mean_mc_p:.5} se={se_mc_p:.5}"
+                    );
+                }
+            });
+        }
+        assert!(total_rollouts >= 2_000_000, "ran {total_rollouts} rollouts");
     }
 }

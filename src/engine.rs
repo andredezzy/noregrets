@@ -240,8 +240,15 @@ impl Hand {
             }
         };
 
-        let live: Vec<usize> = (0..self.n).filter(|&p| !self.folded[p]).collect();
-        if live.len() == 1 {
+        let mut live = [0usize; MAX_PLAYERS];
+        let mut n_live = 0usize;
+        for p in 0..self.n {
+            if !self.folded[p] {
+                live[n_live] = p;
+                n_live += 1;
+            }
+        }
+        if n_live == 1 {
             let w = live[0];
             let called = (0..self.n)
                 .filter(|&p| p != w)
@@ -252,43 +259,63 @@ impl Hand {
             let refund = u64::from(self.hand_commit[w] - called);
             winnings[w] = raked(self.pot() as u64 - refund, 2) + refund;
         } else {
-            // Showdown across side-pot layers.
+            // Showdown across side-pot layers (stack-only, zero heap allocations).
             debug_assert_eq!(self.board_len, 5);
             let mut strength = [0u32; MAX_PLAYERS];
-            for &p in &live {
+            for &p in &live[..n_live] {
                 strength[p] = eval_hole_board(&self.holes[p], &self.board);
             }
 
-            let mut levels: Vec<u32> = self.hand_commit[..self.n]
-                .iter()
-                .copied()
-                .filter(|&c| c > 0)
-                .collect();
-            levels.sort_unstable();
-            levels.dedup();
+            let mut levels = [0u32; MAX_PLAYERS];
+            let mut n_levels = 0usize;
+            for &c in &self.hand_commit[..self.n] {
+                if c > 0 {
+                    levels[n_levels] = c;
+                    n_levels += 1;
+                }
+            }
+            levels[..n_levels].sort_unstable();
+            let mut uniq = 0usize;
+            for i in 0..n_levels {
+                if uniq == 0 || levels[i] != levels[uniq - 1] {
+                    levels[uniq] = levels[i];
+                    uniq += 1;
+                }
+            }
 
             let mut prev = 0u32;
-            for &level in &levels {
-                let layer: u64 = self.hand_commit[..self.n]
-                    .iter()
-                    .map(|&c| (c.min(level).saturating_sub(prev)) as u64)
-                    .sum();
-                let eligible: Vec<usize> = live
-                    .iter()
-                    .copied()
-                    .filter(|&p| self.hand_commit[p] >= level)
-                    .collect();
-                debug_assert!(!eligible.is_empty(), "orphaned side-pot layer");
-                let best = eligible.iter().map(|&p| strength[p]).max().unwrap();
-                let winners: Vec<usize> = eligible
-                    .into_iter()
-                    .filter(|&p| strength[p] == best)
-                    .collect();
-                let payers = self.hand_commit[..self.n].iter().filter(|&&c| c > prev).count();
+            for &level in &levels[..uniq] {
+                let mut layer = 0u64;
+                let mut payers = 0usize;
+                for &c in &self.hand_commit[..self.n] {
+                    if c > prev {
+                        layer += u64::from(c.min(level) - prev);
+                        payers += 1;
+                    }
+                }
+                let mut best = 0u32;
+                let mut has_eligible = false;
+                for &p in &live[..n_live] {
+                    if self.hand_commit[p] >= level {
+                        if !has_eligible || strength[p] > best {
+                            best = strength[p];
+                            has_eligible = true;
+                        }
+                    }
+                }
+                debug_assert!(has_eligible, "orphaned side-pot layer");
+                let mut winners = [0usize; MAX_PLAYERS];
+                let mut n_winners = 0usize;
+                for &p in &live[..n_live] {
+                    if self.hand_commit[p] >= level && strength[p] == best {
+                        winners[n_winners] = p;
+                        n_winners += 1;
+                    }
+                }
                 let layer = raked(layer, payers);
-                let share = layer / winners.len() as u64;
-                let mut rem = layer - share * winners.len() as u64;
-                for &w in &winners {
+                let share = layer / n_winners as u64;
+                let mut rem = layer - share * n_winners as u64;
+                for &w in &winners[..n_winners] {
                     winnings[w] += share;
                     if rem > 0 {
                         winnings[w] += 1;
@@ -320,11 +347,18 @@ impl Hand {
             used[self.holes[p][0] as usize] = true;
             used[self.holes[p][1] as usize] = true;
         }
-        let mut unseen: Vec<Card> = (0..52u8).filter(|&c| !used[c as usize]).collect();
+        let mut unseen = [0u8; 52];
+        let mut n_unseen = 0usize;
+        for c in 0..52u8 {
+            if !used[c as usize] {
+                unseen[n_unseen] = c;
+                n_unseen += 1;
+            }
+        }
         // Partial Fisher-Yates over however many cards we need.
         let need = 2 * self.n + (5 - self.board_len);
-        for k in 0..need.min(unseen.len()) {
-            let j = rng.random_range(k..unseen.len());
+        for k in 0..need.min(n_unseen) {
+            let j = rng.random_range(k..n_unseen);
             unseen.swap(k, j);
         }
         let mut next = 0;
@@ -360,11 +394,18 @@ impl Hand {
                 used[c as usize] = true;
             }
         }
-        let mut unseen: Vec<Card> = (0..52u8).filter(|&c| !used[c as usize]).collect();
+        let mut unseen = [0u8; 52];
+        let mut n_unseen = 0usize;
+        for c in 0..52u8 {
+            if !used[c as usize] {
+                unseen[n_unseen] = c;
+                n_unseen += 1;
+            }
+        }
         let free_seats = (0..self.n).filter(|&p| want[p].is_none()).count();
         let need = 2 * free_seats + (5 - self.board_len);
-        for k in 0..need.min(unseen.len()) {
-            let j = rng.random_range(k..unseen.len());
+        for k in 0..need.min(n_unseen) {
+            let j = rng.random_range(k..n_unseen);
             unseen.swap(k, j);
         }
         let mut next = 0;

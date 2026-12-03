@@ -822,8 +822,9 @@ pub fn resolve_subgame(
         .with_rnr(rnr);
     let waited = match tracker {
         Some(tr) => {
+            let prepared = tr.prepare_sampler(root);
             let sampler = move |h: &mut Hand, rng: &mut SmallRng| {
-                let holes = tr.sample_holes(h, rng);
+                let holes = prepared.sample_holes(rng);
                 h.resample_hidden_with(&holes, rng);
             };
             t.run_subgame(root, root_hist, budget, &SEARCHES, Some(&sampler))
