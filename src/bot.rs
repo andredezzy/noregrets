@@ -1019,6 +1019,7 @@ mod tests {
             &h,
             &hist,
             SearchParams {
+                preflop_resolve: false,
                 time_ms: 60_000, // generous: survives CPU contention in CI
                 max_ms: None,
                 max_iters: 20_000,
@@ -1427,6 +1428,7 @@ mod tests {
             &h,
             &hist,
             SearchParams {
+                preflop_resolve: false,
                 time_ms: 5_000,
                 max_ms: None,
                 max_iters: 300,
@@ -1511,6 +1513,7 @@ mod tests {
                 &table.shadow,
                 &table.hist,
                 SearchParams {
+                    preflop_resolve: false,
                     time_ms: 30_000,
                     max_ms: None,
                     max_iters: 20_000,
@@ -1586,6 +1589,7 @@ mod tests {
             ..TrainConfig::default()
         };
         let params = SearchParams {
+            preflop_resolve: false,
             time_ms: 30_000,
             max_ms: None,
             max_iters: 20_000,
@@ -1726,6 +1730,7 @@ mod tests {
             ..TrainConfig::default()
         };
         let params = SearchParams {
+            preflop_resolve: false,
             time_ms: 100,
             max_ms: None,
             max_iters: 5_000,
@@ -1843,6 +1848,7 @@ mod tests {
             ..TrainConfig::default()
         };
         let params = SearchParams {
+            preflop_resolve: false,
             time_ms: 10_000,
             max_ms: None,
             max_iters: 20_000,
@@ -1939,6 +1945,7 @@ mod tests {
             &h,
             &hist,
             SearchParams {
+                preflop_resolve: false,
                 time_ms: 5_000,
                 max_ms: None,
                 max_iters: 3_000,

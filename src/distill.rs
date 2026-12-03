@@ -278,6 +278,7 @@ mod tests {
         let dcfg = DistillCfg {
             hands: 40,
             params: SearchParams {
+                preflop_resolve: false,
                 time_ms: 300,
                 max_ms: None,
                 max_iters: 500,

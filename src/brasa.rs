@@ -521,6 +521,72 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     }
 }
 
+/// The chance of each preflop move of the player to act at `h` (fold, check or call, raise) with a hand of preflop
+/// rank `rank`, under [`intent_by`]'s rates for `m`: its read is the rank plus a normal noise, so each move is the
+/// normal chance of the read falling between the move's thresholds, and a short stack's shove whatever it holds is
+/// added to the raise. A raise the player cannot make is a call, as the engine plays it; the raise's size is left
+/// out, as it does not depend on the hand. With it, the hands a player holds given what it did are weighed exactly,
+/// where the simulator would sample them.
+pub fn preflop_likelihood(m: &Model, h: &Hand, rank: f64) -> [f64; 3] {
+    let below = |t: f64| normal_below(t - rank, m.preflop_noise);
+    let can_raise = h.raise_bounds().is_some();
+    let moves = |fold: f64, call: f64, raise: f64| if can_raise { [fold, call, raise] } else { [fold, call + raise, 0.0] };
+    if h.can_check() {
+        let raise = below(m.bb_raise);
+        return moves(0.0, 1.0 - raise, raise);
+    }
+    let p = h.to_act();
+    let bb = h.big_blind();
+    let raises = usize::from(h.n_raises());
+    let shove = match h.aggressor().filter(|_| raises > 0) {
+        Some(a) => {
+            let chips = |s: usize| h.stack(s) + h.hand_commit(s);
+            if chips(p).min(chips(a)) < SHORT_STACK_BB * bb {
+                m.short_shove
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+    let (raise, cont) = if raises == 0 {
+        m.unopened
+    } else {
+        let size = h.current_bet() / bb;
+        let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
+        m.facing_raise[(raises - 1).min(1)][z]
+    };
+    let (raises_below, continues_below) = (below(raise.min(cont)), below(cont));
+    let rest = 1.0 - shove;
+    moves(rest * (1.0 - continues_below), rest * (continues_below - raises_below), shove + rest * raises_below)
+}
+
+/// The chance a normal of mean 0 and deviation `sd` falls below `x` (a step at 0 when `sd` is 0).
+fn normal_below(x: f64, sd: f64) -> f64 {
+    if sd <= 0.0 {
+        return if x > 0.0 { 1.0 } else { 0.0 };
+    }
+    0.5 * erfc(-x / (sd * std::f64::consts::SQRT_2))
+}
+
+/// The complementary error function, to a relative error under 1.2e-7 (Numerical Recipes' Chebyshev fit).
+fn erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = -z * z - 1.265_512_23
+        + t * (1.000_023_68
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_07 + t * (-1.135_203_98 + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+    let r = t * poly.exp();
+    if x >= 0.0 {
+        r
+    } else {
+        2.0 - r
+    }
+}
+
 /// The abstract raise on `acts` whose concrete total lands nearest `target`, or check/call when
 /// the menu has none.
 fn nearest_raise(h: &Hand, acts: &[AbsAction], abs: &Abstraction, target: u32) -> AbsAction {
@@ -563,6 +629,53 @@ mod tests {
     use crate::abstraction::AbsConfig;
     use crate::cards::parse_cards;
     use crate::engine::HandConfig;
+
+    #[test]
+    fn the_preflop_likelihood_is_the_chance_intent_by_makes_each_move() {
+        let cfg = HandConfig { num_players: 6, stack: 10_000, sb: 50, bb: 100 };
+        let deck: [Card; 52] = std::array::from_fn(|c| c as Card);
+        let at = |stacks: &[u32], moves: &[PlayerAction]| {
+            let mut h = Hand::new_with_stacks(&cfg, 0, deck, stacks);
+            for &a in moves {
+                h.apply(a);
+            }
+            h
+        };
+        let deep = [10_000; 6];
+        let short = [10_000, 10_000, 10_000, 1_500, 10_000, 10_000];
+        let (f, c) = (PlayerAction::Fold, PlayerAction::CheckCall);
+        let spots = [
+            ("unopened", at(&deep, &[])),
+            ("facing an open", at(&deep, &[PlayerAction::RaiseTo(300)])),
+            ("facing a 3-bet", at(&deep, &[PlayerAction::RaiseTo(300), PlayerAction::RaiseTo(1_000)])),
+            ("a short stack facing an open", at(&short, &[PlayerAction::RaiseTo(400)])),
+            ("the big blind unraised", at(&deep, &[c, f, f, f, c])),
+        ];
+        let m = Model::default();
+        let mut rng = SmallRng::seed_from_u64(3);
+        for (name, h) in &spots {
+            let p = h.to_act();
+            let rank = preflop_rank(h.hole(p));
+            let want = preflop_likelihood(&m, h, rank);
+            assert!((want.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name}: {want:?}");
+            let draws = 40_000;
+            let mut seen = [0usize; 3];
+            for _ in 0..draws {
+                seen[match intent_by(&m, h, 9, &mut rng) {
+                    Intent::Fold => 0,
+                    Intent::CheckCall => 1,
+                    Intent::RaiseTo(_) => 2,
+                }] += 1;
+            }
+            for k in 0..3 {
+                let got = seen[k] as f64 / f64::from(draws);
+                assert!((got - want[k]).abs() < 0.01, "{name} move {k}: sampled {got:.4}, computed {:.4}", want[k]);
+            }
+        }
+        assert!((normal_below(0.0, 1.0) - 0.5).abs() < 1e-7);
+        assert!((normal_below(1.959_964, 1.0) - 0.975).abs() < 1e-6);
+        assert!((normal_below(-1.0, 0.5) - 0.022_750_13).abs() < 1e-6);
+    }
 
     /// A bot seat no one at these tables holds: every bet faced is another player's.
     const NO_BOT: usize = usize::MAX;
