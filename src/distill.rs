@@ -292,6 +292,7 @@ mod tests {
                 final_iteration: false,
                 regrets: crate::bot::Regrets::Plus,
                 brasa: None,
+                river_buckets: None,
             },
             alpha: 0.5,
             seed: 42,

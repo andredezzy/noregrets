@@ -97,6 +97,12 @@ pub struct Policy {
     /// blueprint's. Blueprint lookups (leaf rollouts, fallbacks) always
     /// use `abs`.
     pub search_abs: Option<Arc<Abstraction>>,
+    /// River-only finer card abstraction (`Street::River`, exact per-board
+    /// equity quantiles without touching flop/turn EMD centroids).
+    pub river_search_abs: Option<Arc<Abstraction>>,
+    /// Per-bucket-count cache for per-request `SearchParams::river_buckets`,
+    /// preserving `abs.memo_bound()` and sharing `river_boards` across requests.
+    river_abs_cache: Arc<std::sync::Mutex<std::collections::HashMap<u16, Arc<Abstraction>>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +165,10 @@ pub struct SearchParams {
     /// The Brasa model the search's opponents play in its model share (`model_p`): None the one in play
     /// (`brasa::model`), else this one, a server's second model that a request names.
     pub brasa: Option<&'static crate::brasa::Model>,
+    /// River-only finer bucket count (`1..=255`) for MCCFR river resolves (`Street::River` only; flop and turn
+    /// keep `Policy::abs` with its potential-aware EMD centroids untouched). None uses `Policy::river_search_abs`
+    /// or the blueprint's buckets.
+    pub river_buckets: Option<u16>,
 }
 
 /// How an MCCFR resolve keeps its regrets. Floored at zero (CFR+), an action that loses in almost every sample regains
@@ -232,6 +242,7 @@ impl Default for SearchParams {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            river_buckets: None,
         }
     }
 }
@@ -281,21 +292,63 @@ impl Policy {
             abs,
             value_net: None,
             search_abs: None,
+            river_search_abs: None,
+            river_abs_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// Build a bounded abstraction for `buckets` postflop buckets inheriting `self.abs.memo_bound()`.
+    fn build_search_abs(&self, buckets: u16, cache_cap: usize) -> Arc<Abstraction> {
+        assert!(
+            (1..=255).contains(&buckets),
+            "search buckets must be in 1..=255 (8-bit postflop card bucket encoding), got {buckets}"
+        );
+        let mut abs = Abstraction::new(AbsConfig {
+            postflop_buckets: buckets,
+            cache_cap,
+            ..self.abs.cfg.clone()
+        });
+        if let Some(bound) = self.abs.memo_bound() {
+            abs = abs.with_memo_bound(bound);
+        }
+        Arc::new(abs)
     }
 
     /// Solve multiway subgames over `buckets` postflop card buckets
     /// (equity quantiles; exact per-board on the river) instead of the
-    /// blueprint's.
+    /// blueprint's, inheriting `self.abs.memo_bound()`.
+    ///
+    /// Note: flop and turn centroids are NOT present on the new abstraction,
+    /// so enabling this on flop/turn falls back to raw `equity_vs_random`.
+    /// Prefer [`Self::with_river_search_buckets`] for river-only finer buckets
+    /// while keeping potential-aware EMD centroids on flop and turn.
     pub fn with_search_buckets(mut self, buckets: Option<u16>) -> Self {
-        self.search_abs = buckets.map(|b| {
-            Arc::new(Abstraction::new(AbsConfig {
-                postflop_buckets: b,
-                cache_cap: 4_000_000,
-                ..self.abs.cfg.clone()
-            }))
-        });
+        self.search_abs = buckets.map(|b| self.build_search_abs(b, 4_000_000));
         self
+    }
+
+    /// Solve river MCCFR subgames (`Street::River` only) over `buckets` (`1..=255`)
+    /// exact per-board strength quantile buckets, inheriting `self.abs.memo_bound()`.
+    /// Flop and turn resolves stay on `self.abs`, preserving potential-aware EMD centroids.
+    pub fn with_river_search_buckets(mut self, buckets: Option<u16>) -> Self {
+        self.river_search_abs = buckets.map(|b| self.river_abstraction(b));
+        self
+    }
+
+    /// Cached river-only abstraction for `buckets` (`1..=255`), inheriting `self.abs.memo_bound()`.
+    pub fn river_abstraction(&self, buckets: u16) -> Arc<Abstraction> {
+        assert!(
+            (1..=255).contains(&buckets),
+            "river_buckets must be in 1..=255 (8-bit postflop card bucket encoding), got {buckets}"
+        );
+        if buckets == self.abs.cfg.postflop_buckets {
+            return self.abs.clone();
+        }
+        let mut cache = self.river_abs_cache.lock().expect("river_abs_cache lock");
+        cache
+            .entry(buckets)
+            .or_insert_with(|| self.build_search_abs(buckets, 0))
+            .clone()
     }
 
     pub fn with_value_net(mut self, net: Option<Arc<ValueNet>>) -> Self {
@@ -311,6 +364,8 @@ impl Policy {
             abs: self.abs.clone(),
             value_net: None,
             search_abs: self.search_abs.clone(),
+            river_search_abs: self.river_search_abs.clone(),
+            river_abs_cache: self.river_abs_cache.clone(),
         }
     }
 
@@ -508,7 +563,18 @@ impl Policy {
                 root: None,
             })
         };
-        let sabs = self.search_abs.clone().unwrap_or_else(|| self.abs.clone());
+        let sabs = if real.street() == Street::River {
+            if let Some(b) = params.river_buckets {
+                self.river_abstraction(b)
+            } else {
+                self.river_search_abs
+                    .clone()
+                    .or_else(|| self.search_abs.clone())
+                    .unwrap_or_else(|| self.abs.clone())
+            }
+        } else {
+            self.search_abs.clone().unwrap_or_else(|| self.abs.clone())
+        };
         let sabs = match params.menu {
             Some(menu) if menu != sabs.cfg.menu => Arc::new(sabs.with_menu(menu)),
             _ => sabs,
@@ -1018,6 +1084,7 @@ mod tests {
                 final_iteration: false,
                 regrets: Regrets::Plus,
                 brasa: None,
+                river_buckets: None,
             },
             None,
             None,
@@ -1426,6 +1493,7 @@ mod tests {
                 final_iteration: false,
                 regrets: Regrets::Plus,
                 brasa: None,
+                river_buckets: None,
             },
             &train_cfg,
             Some(&tracker),
@@ -1510,6 +1578,7 @@ mod tests {
                     final_iteration: false,
                     regrets: Regrets::Plus,
                     brasa: None,
+                    river_buckets: None,
                 },
                 &train_cfg,
                 Some(&tracker),
@@ -1585,6 +1654,7 @@ mod tests {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            river_buckets: None,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         for _ in 0..4 {
@@ -1725,6 +1795,7 @@ mod tests {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            river_buckets: None,
         };
         let mut table = Table::new(&hand_cfg, 0, deck);
         table.apply_abs(AbsAction::CheckCall, &abs);
@@ -1842,6 +1913,7 @@ mod tests {
             final_iteration: false,
             regrets: Regrets::Plus,
             brasa: None,
+            river_buckets: None,
         };
         // EV of calling 800 real: .42(+900) - .58(900) = -144 < fold -100.
         let mut rng = SmallRng::seed_from_u64(9);
@@ -1938,6 +2010,7 @@ mod tests {
                 final_iteration: false,
                 regrets: Regrets::Plus,
                 brasa: None,
+                river_buckets: None,
             },
             Some(&tracker),
             Some(LeafCfg {
@@ -2015,5 +2088,64 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(3);
         let bucket = model.abs.bucket(h.hole(hero), h.board(), &mut rng);
         assert!(model.avg_strategy(bucket, &hist).is_some(), "the hero's strategy is learned");
+    }
+
+    #[test]
+    fn with_search_buckets_and_river_search_buckets_inherit_memo_bound() {
+        use crate::abstraction::MemoBound;
+        let bound = MemoBound { buckets: 1234, river_boards: 567 };
+        let abs = Arc::new(
+            Abstraction::new(AbsConfig { postflop_buckets: 12, ..AbsConfig::default() })
+                .with_memo_bound(bound),
+        );
+        let bp = Blueprint {
+            strategies: crate::cfr::StrategyMap::default(),
+            iterations: 0,
+            num_players: 6,
+            abs_cfg: abs.cfg.clone(),
+            centroids: None,
+        };
+        let policy = Policy::new(bp, abs)
+            .with_search_buckets(Some(32))
+            .with_river_search_buckets(Some(128));
+        assert_eq!(policy.search_abs.as_ref().unwrap().memo_bound(), Some(bound));
+        assert_eq!(policy.river_search_abs.as_ref().unwrap().memo_bound(), Some(bound));
+        assert_eq!(policy.river_search_abs.as_ref().unwrap().cfg.postflop_buckets, 128);
+        // Cached per-request river_abstraction also inherits memo_bound and shares Arc across calls.
+        let r64_a = policy.river_abstraction(64);
+        let r64_b = policy.river_abstraction(64);
+        assert!(Arc::ptr_eq(&r64_a, &r64_b));
+        assert_eq!(r64_a.memo_bound(), Some(bound));
+        assert_eq!(r64_a.cfg.postflop_buckets, 64);
+        // Out-of-range bucket counts are rejected.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| policy.river_abstraction(0))).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| policy.river_abstraction(256))).is_err());
+    }
+
+    #[test]
+    fn river_search_buckets_refines_only_river_and_leaves_flop_and_turn_on_blueprint_abs() {
+        let abs = Arc::new(Abstraction::new(AbsConfig { postflop_buckets: 12, ..AbsConfig::default() }));
+        let bp = Blueprint {
+            strategies: crate::cfr::StrategyMap::default(),
+            iterations: 0,
+            num_players: 2,
+            abs_cfg: abs.cfg.clone(),
+            centroids: None,
+        };
+        let policy = Policy::new(bp, abs.clone()).with_river_search_buckets(Some(128));
+        assert!(policy.search_abs.is_none(), "flop/turn search_abs stays unset");
+        let rabs = policy.river_abstraction(128);
+        // On a flush-possible river, nut flush vs low flush vs top pair are lumped in 12 buckets,
+        // but cleanly separated in 128 river buckets.
+        let board = crate::cards::parse_cards("Kh 9h 4h 2c 7d").unwrap();
+        let nut_flush = crate::cards::parse_cards("Ah Qh").unwrap();
+        let low_flush = crate::cards::parse_cards("5h 3h").unwrap();
+        let mut rng = SmallRng::seed_from_u64(11);
+        let b12_nut = abs.bucket([nut_flush[0], nut_flush[1]], &board, &mut rng);
+        let b12_low = abs.bucket([low_flush[0], low_flush[1]], &board, &mut rng);
+        assert_eq!(b12_nut, b12_low, "12 buckets lumps nut flush and low flush into bucket {b12_nut}");
+        let b128_nut = rabs.bucket([nut_flush[0], nut_flush[1]], &board, &mut rng);
+        let b128_low = rabs.bucket([low_flush[0], low_flush[1]], &board, &mut rng);
+        assert!(b128_nut > b128_low, "128 river buckets separates nut flush ({b128_nut}) from low flush ({b128_low})");
     }
 }
