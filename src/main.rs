@@ -162,8 +162,12 @@ enum Cmd {
         prune_per_weight: bool,
         /// (Without --resume this and --regret-discount do nothing.) On resume, count iteration weights from the checkpoint's count: linear CFR restarts there, the
         /// checkpoint's regrets and strategy sums a prior (scale them with --regret-discount and --strat-discount).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "weight_from")]
         restart_weights: bool,
+        /// Count iteration weights from this iteration (the weight is t minus it): a run restarted with
+        /// --restart-weights and resumed from its own checkpoint keeps its first start here.
+        #[arg(long)]
+        weight_from: Option<u64>,
         /// On resume, scale every regret by this factor: the current strategies stay, and the iterations to come
         /// move them sooner.
         #[arg(long, default_value_t = 1.0)]
@@ -571,6 +575,7 @@ fn main() {
             threads,
             prune_per_weight,
             restart_weights,
+            weight_from,
             regret_discount,
             count_preflop_visits,
         } => {
@@ -625,6 +630,13 @@ fn main() {
                     if restart_weights {
                         t.cfg.weight_from = t.iterations();
                         println!("iteration weights restart at {}", t.cfg.weight_from);
+                    }
+                    if let Some(from) = weight_from {
+                        if from > t.iterations() {
+                            die(&format!("--weight-from {from} is past the checkpoint's {} iterations", t.iterations()));
+                        }
+                        t.cfg.weight_from = from;
+                        println!("iteration weights count from {from}");
                     }
                     if let Some(table_path) = &bucket_table {
                         let table = pluribus::abstraction::BucketTable::load(table_path)
