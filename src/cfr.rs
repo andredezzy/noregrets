@@ -938,9 +938,10 @@ impl Trainer {
         sampler: Option<&RootSampler<'_>>,
     ) -> Duration {
         let search = clock.enter(&budget);
-        if self.rnr.is_some() && !root.board().is_empty() {
-            crate::brasa::warm_board(root.board());
-        }
+        let board_cache = self
+            .rnr
+            .as_ref()
+            .and_then(|_| crate::brasa::SubgameBoardCache::new(root.board(), rayon::current_num_threads() > 1));
         let n = root.num_players();
         let hero = self.spine.as_ref().map_or(root.to_act(), |s| s.hero);
         while self.iterations() < budget.iters {
@@ -976,7 +977,9 @@ impl Trainer {
                 }
                 let mut hist = root_hist.to_vec();
                 let weight = if self.dcfr.is_some() { 1.0 } else { t as f64 };
-                self.traverse(&h, &mut hist, traverser, weight, 1.0, false, model_opp, &mut rng);
+                crate::brasa::with_subgame_cache(board_cache.as_ref(), || {
+                    self.traverse(&h, &mut hist, traverser, weight, 1.0, false, model_opp, &mut rng);
+                });
             });
             self.iters_done.fetch_add(ran.into_inner(), Ordering::Relaxed);
             if let Some(d) = self.dcfr {
@@ -1282,9 +1285,9 @@ impl Trainer {
             *bias = sample_index(&sigma, rng);
         }
 
-        let bp_hist = self.blueprint_hist(lc, hist);
+        let mut bp_hist = self.blueprint_hist(lc, hist).into_owned();
         if h.folded(traverser) || h.all_in(traverser) {
-            return self.leaf_rollout(h, &bp_hist, &biases, traverser, lc, model, rng);
+            return self.leaf_rollout(h, &mut bp_hist, &biases, traverser, lc, model, rng);
         }
 
         let bucket = self.abs.bucket(h.hole(traverser), h.board(), rng);
@@ -1298,7 +1301,7 @@ impl Trainer {
         for (b, u) in utils.iter_mut().enumerate() {
             let mut bs = biases;
             bs[traverser] = b;
-            *u = self.leaf_rollout(h, &bp_hist, &bs, traverser, lc, model, rng);
+            *u = self.leaf_rollout(h, &mut bp_hist, &bs, traverser, lc, model, rng);
             node_util += sigma[b] * *u;
         }
         let floor = self.regret_floor(hist.len());
@@ -1357,7 +1360,7 @@ impl Trainer {
     fn leaf_rollout(
         &self,
         h: &Hand,
-        hist: &[u8],
+        hist: &mut Vec<u8>,
         biases: &[usize; MAX_PLAYERS],
         traverser: usize,
         lc: &LeafCfg,
@@ -1365,7 +1368,7 @@ impl Trainer {
         rng: &mut SmallRng,
     ) -> f64 {
         let mut h = h.clone();
-        let mut hist = hist.to_vec();
+        let saved_len = hist.len();
         let mut probs = [0.0f64; MAX_ACTS];
         while !h.is_terminal() {
             let p = h.to_act();
@@ -1379,7 +1382,7 @@ impl Trainer {
                 _ => {
                     let bucket = lc.abs.key_bucket(&h, h.hole(p), rng);
                     let ps = &mut probs[..n];
-                    match lc.blueprint.get(bucket, &hist) {
+                    match lc.blueprint.get(bucket, hist) {
                         Some(s) if s.len() == n => {
                             for (dst, &x) in ps.iter_mut().zip(s) {
                                 *dst = x as f64;
@@ -1398,6 +1401,7 @@ impl Trainer {
                 hist.push(TOKEN_STREET_SEP);
             }
         }
+        hist.truncate(saved_len);
         h.utilities()[traverser] as f64
     }
 

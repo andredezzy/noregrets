@@ -243,6 +243,153 @@ impl RangeTracker {
         }
         out
     }
+
+    /// Precompute O(1) Walker/Vose alias samplers for all live seats on `root`'s fixed board.
+    /// Produces the exact same joint hole-card distribution as [`Self::sample_holes`] (O(1) alias
+    /// draws with bitmask rejection for seat-to-seat card collisions, falling back to an exact
+    /// linear scan only if 16 consecutive draws collide).
+    pub fn prepare_sampler(&self, root: &Hand) -> PreparedRangeSampler {
+        let mut board_mask = 0u64;
+        for &c in root.board() {
+            board_mask |= 1u64 << c;
+        }
+        let mut seats: [Option<PreparedSeatSampler>; MAX_PLAYERS] = Default::default();
+        for seat in 0..self.n.min(MAX_PLAYERS) {
+            if root.folded(seat) {
+                continue;
+            }
+            seats[seat] = PreparedSeatSampler::build(&self.combos, &self.weights[seat], board_mask);
+        }
+        PreparedRangeSampler { n: self.n, seats }
+    }
+}
+
+/// Precomputed Walker/Vose O(1) alias sampler for one seat's range on a fixed root board.
+struct PreparedSeatSampler {
+    combos: Vec<[Card; 2]>,
+    masks: Vec<u64>,
+    weights: Vec<f64>,
+    prob: Vec<f64>,
+    alias: Vec<u16>,
+}
+
+impl PreparedSeatSampler {
+    fn build(all_combos: &[[Card; 2]], all_weights: &[f64], board_mask: u64) -> Option<Self> {
+        let mut combos = Vec::new();
+        let mut masks = Vec::new();
+        let mut weights = Vec::new();
+        let mut total = 0.0f64;
+        for (&combo, &w) in all_combos.iter().zip(all_weights) {
+            if w > 0.0 {
+                let mask = (1u64 << combo[0]) | (1u64 << combo[1]);
+                if (mask & board_mask) == 0 {
+                    combos.push(combo);
+                    masks.push(mask);
+                    weights.push(w);
+                    total += w;
+                }
+            }
+        }
+        if combos.is_empty() || total <= 0.0 {
+            return None;
+        }
+        let m = combos.len();
+        let scale = m as f64 / total;
+        let mut scaled: Vec<f64> = weights.iter().map(|&w| w * scale).collect();
+        let mut small = Vec::with_capacity(m);
+        let mut large = Vec::with_capacity(m);
+        for (i, &s) in scaled.iter().enumerate() {
+            if s < 1.0 {
+                small.push(i);
+            } else {
+                large.push(i);
+            }
+        }
+        let mut prob = vec![1.0f64; m];
+        let mut alias = vec![0u16; m];
+        while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+            prob[s] = scaled[s];
+            alias[s] = l as u16;
+            scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+            if scaled[l] < 1.0 {
+                small.push(l);
+            } else {
+                large.push(l);
+            }
+        }
+        for i in large.into_iter().chain(small) {
+            prob[i] = 1.0;
+            alias[i] = i as u16;
+        }
+        Some(PreparedSeatSampler { combos, masks, weights, prob, alias })
+    }
+
+    #[inline]
+    fn sample_avoiding(&self, used_mask: u64, rng: &mut SmallRng) -> Option<([Card; 2], u64)> {
+        let m = self.combos.len();
+        let mf = m as f64;
+        for _ in 0..16 {
+            let x = rng.random::<f64>() * mf;
+            let idx = (x as usize).min(m - 1);
+            let frac = x - idx as f64;
+            let pick = if frac < self.prob[idx] { idx } else { self.alias[idx] as usize };
+            let mask = self.masks[pick];
+            if (mask & used_mask) == 0 {
+                return Some((self.combos[pick], mask));
+            }
+        }
+        // Exact fallback when almost all weight is blocked by earlier seats' cards.
+        let mut total = 0.0f64;
+        for (&mask, &w) in self.masks.iter().zip(&self.weights) {
+            if (mask & used_mask) == 0 {
+                total += w;
+            }
+        }
+        if total <= 0.0 {
+            return None;
+        }
+        let mut r = rng.random::<f64>() * total;
+        for i in 0..m {
+            let mask = self.masks[i];
+            if (mask & used_mask) == 0 {
+                r -= self.weights[i];
+                if r <= 0.0 {
+                    return Some((self.combos[i], mask));
+                }
+            }
+        }
+        // Floating-point tail guard: return the last unblocked combo.
+        for i in (0..m).rev() {
+            let mask = self.masks[i];
+            if (mask & used_mask) == 0 {
+                return Some((self.combos[i], mask));
+            }
+        }
+        None
+    }
+}
+
+/// Precomputed per-resolve sampler for [`RangeTracker::sample_holes`].
+pub struct PreparedRangeSampler {
+    n: usize,
+    seats: [Option<PreparedSeatSampler>; MAX_PLAYERS],
+}
+
+impl PreparedRangeSampler {
+    #[inline]
+    pub fn sample_holes(&self, rng: &mut SmallRng) -> [Option<[Card; 2]>; MAX_PLAYERS] {
+        let mut out: [Option<[Card; 2]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        let mut used_mask = 0u64;
+        for seat in 0..self.n.min(MAX_PLAYERS) {
+            if let Some(ref sampler) = self.seats[seat] {
+                if let Some((combo, mask)) = sampler.sample_avoiding(used_mask, rng) {
+                    out[seat] = Some(combo);
+                    used_mask |= mask;
+                }
+            }
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +559,100 @@ mod tests {
             // Seat 2 (uniform) gets some combo not colliding with seat 0/1.
             if let (Some(a), Some(b)) = (holes[0].or(holes[1]), holes[2]) {
                 assert!(a[0] != b[0] && a[0] != b[1] && a[1] != b[0] && a[1] != b[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_range_sampler_matches_exact_conditional_distribution() {
+        // 3 live seats on a flop, with strongly skewed non-uniform weights and seat-to-seat card overlap
+        // (including a concentrated seat that exercises both the alias fast path and collision fallback).
+        let board = parse_cards("As Kd 7h").unwrap();
+        let mut deck = fresh_deck();
+        // Put the 3 flop cards at indices 6, 7, 8 (after 3*2=6 hole cards) and ensure no duplicates.
+        let mut used = [false; 52];
+        for &b in &board {
+            used[b as usize] = true;
+        }
+        let mut rest = (0..52u8).filter(|&c| !used[c as usize]);
+        for i in 0..6 {
+            deck[i] = rest.next().unwrap();
+        }
+        deck[6..9].copy_from_slice(&board);
+        for i in 9..52 {
+            deck[i] = rest.next().unwrap();
+        }
+        let mut h = Hand::new(&HandConfig { num_players: 3, ..HandConfig::default() }, 0, deck);
+        // Advance to flop.
+        h.apply(crate::engine::PlayerAction::CheckCall);
+        h.apply(crate::engine::PlayerAction::CheckCall);
+        h.apply(crate::engine::PlayerAction::CheckCall);
+        assert_eq!(h.board().len(), 3);
+
+        let mut t = RangeTracker::new(3);
+        // Seat 0: only 4 combos with weights [1, 3, 6, 10] (sharing Ah and Kh across combos).
+        let s0_combos = ["Ah Ac", "Ah Qh", "Kh Kc", "Qc Qd"]
+            .map(|s| parse_cards(s).unwrap())
+            .map(|v| [v[0], v[1]]);
+        let s0_w = [1.0, 3.0, 6.0, 10.0];
+        // Seat 1: 3 combos overlapping with seat 0's Ah/Kh/Qc, weights [50, 49, 1].
+        let s1_combos = ["Ah Ac", "Kh Kc", "2c 2d"]
+            .map(|s| parse_cards(s).unwrap())
+            .map(|v| [v[0], v[1]]);
+        let s1_w = [50.0, 49.0, 1.0];
+
+        t.weights[0].fill(0.0);
+        for (c, w) in s0_combos.iter().zip(s0_w) {
+            t.weights[0][combo_index(c[0], c[1])] = w;
+        }
+        t.weights[1].fill(0.0);
+        for (c, w) in s1_combos.iter().zip(s1_w) {
+            t.weights[1][combo_index(c[0], c[1])] = w;
+        }
+        // Seat 2: smooth skewed weights over all combos.
+        for ci in 0..NUM_COMBOS {
+            t.weights[2][ci] = 1.0 + ((ci * 17) % 13) as f64;
+        }
+
+        let prepared = t.prepare_sampler(&h);
+        let mut rng_ref = SmallRng::seed_from_u64(101);
+        let mut rng_fast = SmallRng::seed_from_u64(202);
+        const DRAWS: usize = 400_000;
+        let mut ref_joint = [[0u64; 3]; 4];
+        let mut fast_joint = [[0u64; 3]; 4];
+        let idx0 = |c: [Card; 2]| s0_combos.iter().position(|&x| combo_index(x[0], x[1]) == combo_index(c[0], c[1])).unwrap();
+        let idx1 = |c: [Card; 2]| s1_combos.iter().position(|&x| combo_index(x[0], x[1]) == combo_index(c[0], c[1])).unwrap();
+        for _ in 0..DRAWS {
+            let hr = t.sample_holes(&h, &mut rng_ref);
+            ref_joint[idx0(hr[0].unwrap())][idx1(hr[1].unwrap())] += 1;
+
+            let hf = prepared.sample_holes(&mut rng_fast);
+            // Verify zero collisions with board or between seats.
+            let mut seen = [false; 52];
+            for &b in h.board() {
+                seen[b as usize] = true;
+            }
+            for s in 0..3 {
+                let c = hf[s].unwrap();
+                assert!(!seen[c[0] as usize] && !seen[c[1] as usize]);
+                seen[c[0] as usize] = true;
+                seen[c[1] as usize] = true;
+            }
+            fast_joint[idx0(hf[0].unwrap())][idx1(hf[1].unwrap())] += 1;
+        }
+        for i in 0..4 {
+            for j in 0..3 {
+                let p_ref = ref_joint[i][j] as f64 / DRAWS as f64;
+                let p_fast = fast_joint[i][j] as f64 / DRAWS as f64;
+                if p_ref == 0.0 {
+                    assert_eq!(fast_joint[i][j], 0, "forbidden colliding pair ({i},{j}) sampled");
+                } else {
+                    let se = (2.0 * p_ref * (1.0 - p_ref) / DRAWS as f64).sqrt();
+                    assert!(
+                        (p_ref - p_fast).abs() < 4.5 * se + 1e-4,
+                        "joint ({i},{j}): ref={p_ref:.5}, fast={p_fast:.5}, se={se:.5}"
+                    );
+                }
             }
         }
     }

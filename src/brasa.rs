@@ -11,13 +11,12 @@ use crate::cards::{rank, suit, Card};
 use crate::engine::{Hand, PlayerAction, Street};
 use crate::eval::{eval7, eval_hole_board};
 use crate::search::{all_combos, combo_index, NUM_COMBOS};
-use dashmap::DashMap;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::sync::{Arc, OnceLock};
+use std::cell::Cell;
+use std::sync::OnceLock;
 
 /// The rates and read noises a Brasa player acts by. Preflop, they are moment-matched in the simulator: a simulated
 /// table's raise, call and fold shares by position and raise faced sit within a point of those of Brasa's players.
@@ -329,40 +328,7 @@ pub fn read(rank: f64, noise: f64, rng: &mut SmallRng) -> f64 {
     rank + noise * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
 }
 
-/// All 24 suit permutations, for canonicalizing flop/turn/river boards.
-const SUIT_PERMS: [[u8; 4]; 24] = [
-    [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
-    [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
-    [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
-    [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
-];
-
-/// Suit-canonical key and suit permutation for a 3-, 4-, or 5-card board.
-fn canonical_board_n(board: &[Card]) -> (u64, [u8; 4]) {
-    let len = board.len();
-    debug_assert!((3..=5).contains(&len));
-    let mut best_key = u64::MAX;
-    let mut best_perm = SUIT_PERMS[0];
-    for perm in &SUIT_PERMS {
-        let mut b = [0u8; 5];
-        for i in 0..len {
-            let src = board[i];
-            b[i] = (src & !3) | perm[(src & 3) as usize];
-        }
-        b[..len].sort_unstable();
-        let mut key = 0u64;
-        for &c in &b[..len] {
-            key = (key << 6) | u64::from(c);
-        }
-        if key < best_key {
-            best_key = key;
-            best_perm = *perm;
-        }
-    }
-    (best_key, best_perm)
-}
-
-/// Exact single-rollout showdown probabilities for one hole combo on a fixed canonical board.
+/// Exact single-rollout showdown probabilities for one hole combo on a fixed board.
 #[derive(Clone, Copy, Default)]
 struct ComboStrength {
     /// Exact P(ours > opp) against a uniform non-overlapping opponent hand and runout.
@@ -636,149 +602,140 @@ fn build_flop_strength_table(board3: &[Card; 3], parallel: bool) -> BoardStrengt
     finalize_table(&acc, &pair_count, 1_070_190.0, 990.0)
 }
 
-type StrengthMap = DashMap<u64, Arc<OnceLock<BoardStrengthTable>>, ahash::RandomState>;
-
-const RIVER_CACHE_CAP: usize = 4_096;
-const TURN_CACHE_CAP: usize = 512;
-const FLOP_CACHE_CAP: usize = 256;
-
-fn river_cache() -> &'static StrengthMap {
-    static MAP: OnceLock<StrengthMap> = OnceLock::new();
-    MAP.get_or_init(|| DashMap::with_hasher(ahash::RandomState::default()))
+/// Per-resolve exact board strength cache rooted at one postflop board.
+///
+/// Direct O(1) array indexing by dealt turn/river card with zero global locks, zero hashing, zero
+/// suit canonicalization on lookup, and zero eviction thrashing across concurrent resolves or sims.
+/// Freed immediately when the resolve returns.
+pub struct SubgameBoardCache {
+    inner: SubgameCacheInner,
 }
 
-fn turn_cache() -> &'static StrengthMap {
-    static MAP: OnceLock<StrengthMap> = OnceLock::new();
-    MAP.get_or_init(|| DashMap::with_hasher(ahash::RandomState::default()))
+enum SubgameCacheInner {
+    River {
+        board: [Card; 5],
+        table: Box<BoardStrengthTable>,
+    },
+    Turn {
+        board4: [Card; 4],
+        turn_table: Box<BoardStrengthTable>,
+        rivers: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+    },
+    Flop {
+        board3: [Card; 3],
+        flop_table: Box<BoardStrengthTable>,
+        turns: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+        rivers: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+    },
 }
 
-fn flop_cache() -> &'static StrengthMap {
-    static MAP: OnceLock<StrengthMap> = OnceLock::new();
-    MAP.get_or_init(|| DashMap::with_hasher(ahash::RandomState::default()))
-}
-
-fn get_or_init_table(
-    map: &'static StrengthMap,
-    cap: usize,
-    bkey: u64,
-    build: impl FnOnce() -> BoardStrengthTable,
-) -> Arc<OnceLock<BoardStrengthTable>> {
-    if let Some(cell) = map.get(&bkey) {
-        let cell = cell.clone();
-        let _ = cell.get_or_init(build);
-        return cell;
-    }
-    if map.len() >= cap {
-        map.clear();
-    }
-    // Insert an empty OnceLock and drop the shard write lock immediately before building,
-    // so parallel table construction can never deadlock on a DashMap shard lock.
-    let cell = map.entry(bkey).or_insert_with(|| Arc::new(OnceLock::new())).clone();
-    let _ = cell.get_or_init(build);
-    cell
-}
-
-fn lookup_board_strength(hole: [Card; 2], board: &[Card]) -> ComboStrength {
-    let len = board.len();
-    let mut bbuf = [0u8; 5];
-    bbuf[..len].copy_from_slice(board);
-    thread_local! {
-        static LAST_RIVER: RefCell<Option<([Card; 5], [u8; 4], Arc<OnceLock<BoardStrengthTable>>)>> = const { RefCell::new(None) };
-        static LAST_TURN: RefCell<Option<([Card; 4], [u8; 4], Arc<OnceLock<BoardStrengthTable>>)>> = const { RefCell::new(None) };
-        static LAST_FLOP: RefCell<Option<([Card; 3], [u8; 4], Arc<OnceLock<BoardStrengthTable>>)>> = const { RefCell::new(None) };
-    }
-    let (perm, cell) = match len {
-        5 => {
-            let b5 = [bbuf[0], bbuf[1], bbuf[2], bbuf[3], bbuf[4]];
-            let hit = LAST_RIVER.with(|l| l.borrow().as_ref().filter(|(b, _, _)| *b == b5).map(|(_, p, t)| (*p, t.clone())));
-            match hit {
-                Some(h) => h,
-                None => {
-                    let (bkey, perm) = canonical_board_n(&b5);
-                    let mut cb = [0u8; 5];
-                    for i in 0..5 {
-                        cb[i] = (b5[i] & !3) | perm[(b5[i] & 3) as usize];
-                    }
-                    let cell = get_or_init_table(river_cache(), RIVER_CACHE_CAP, bkey, || build_river_strength_table(&cb));
-                    LAST_RIVER.with(|l| *l.borrow_mut() = Some((b5, perm, cell.clone())));
-                    (perm, cell)
+impl SubgameBoardCache {
+    /// Build a cache rooted at `root_board` (flop, turn, or river), pre-warming the root board
+    /// table (in parallel when `parallel` is true). Returns `None` for preflop boards.
+    pub fn new(root_board: &[Card], parallel: bool) -> Option<Self> {
+        let inner = match root_board.len() {
+            5 => {
+                let board = [root_board[0], root_board[1], root_board[2], root_board[3], root_board[4]];
+                SubgameCacheInner::River {
+                    board,
+                    table: Box::new(build_river_strength_table(&board)),
                 }
             }
-        }
-        4 => {
-            let b4 = [bbuf[0], bbuf[1], bbuf[2], bbuf[3]];
-            let hit = LAST_TURN.with(|l| l.borrow().as_ref().filter(|(b, _, _)| *b == b4).map(|(_, p, t)| (*p, t.clone())));
-            match hit {
-                Some(h) => h,
-                None => {
-                    let (bkey, perm) = canonical_board_n(&b4);
-                    let mut cb = [0u8; 4];
-                    for i in 0..4 {
-                        cb[i] = (b4[i] & !3) | perm[(b4[i] & 3) as usize];
-                    }
-                    let cell = get_or_init_table(turn_cache(), TURN_CACHE_CAP, bkey, || build_turn_strength_table(&cb, false));
-                    LAST_TURN.with(|l| *l.borrow_mut() = Some((b4, perm, cell.clone())));
-                    (perm, cell)
-                }
+            4 => {
+                let board4 = [root_board[0], root_board[1], root_board[2], root_board[3]];
+                let turn_table = Box::new(build_turn_strength_table(&board4, parallel));
+                let rivers = (0..52).map(|_| OnceLock::new()).collect();
+                SubgameCacheInner::Turn { board4, turn_table, rivers }
             }
-        }
-        3 => {
-            let b3 = [bbuf[0], bbuf[1], bbuf[2]];
-            let hit = LAST_FLOP.with(|l| l.borrow().as_ref().filter(|(b, _, _)| *b == b3).map(|(_, p, t)| (*p, t.clone())));
-            match hit {
-                Some(h) => h,
-                None => {
-                    let (bkey, perm) = canonical_board_n(&b3);
-                    let mut cb = [0u8; 3];
-                    for i in 0..3 {
-                        cb[i] = (b3[i] & !3) | perm[(b3[i] & 3) as usize];
-                    }
-                    let cell = get_or_init_table(flop_cache(), FLOP_CACHE_CAP, bkey, || build_flop_strength_table(&cb, false));
-                    LAST_FLOP.with(|l| *l.borrow_mut() = Some((b3, perm, cell.clone())));
-                    (perm, cell)
-                }
+            3 => {
+                let board3 = [root_board[0], root_board[1], root_board[2]];
+                let flop_table = Box::new(build_flop_strength_table(&board3, parallel));
+                let turns = (0..52).map(|_| OnceLock::new()).collect();
+                let rivers = (0..NUM_COMBOS).map(|_| OnceLock::new()).collect();
+                SubgameCacheInner::Flop { board3, flop_table, turns, rivers }
             }
+            _ => return None,
+        };
+        Some(SubgameBoardCache { inner })
+    }
+
+    #[inline]
+    fn lookup(&self, hole: [Card; 2], board: &[Card]) -> Option<ComboStrength> {
+        let ci = combo_index(hole[0], hole[1]);
+        match &self.inner {
+            SubgameCacheInner::River { board: b5, table } => {
+                (board.len() == 5 && board == b5).then(|| table.entries[ci])
+            }
+            SubgameCacheInner::Turn { board4, turn_table, rivers } => match board.len() {
+                4 if board == board4 => Some(turn_table.entries[ci]),
+                5 if &board[..4] == board4 => {
+                    let r = board[4];
+                    let tbl = rivers[r as usize].get_or_init(|| {
+                        let b5 = [board4[0], board4[1], board4[2], board4[3], r];
+                        Box::new(build_river_strength_table(&b5))
+                    });
+                    Some(tbl.entries[ci])
+                }
+                _ => None,
+            },
+            SubgameCacheInner::Flop { board3, flop_table, turns, rivers } => match board.len() {
+                3 if board == board3 => Some(flop_table.entries[ci]),
+                4 if &board[..3] == board3 => {
+                    let t = board[3];
+                    let tbl = turns[t as usize].get_or_init(|| {
+                        let b4 = [board3[0], board3[1], board3[2], t];
+                        Box::new(build_turn_strength_table(&b4, false))
+                    });
+                    Some(tbl.entries[ci])
+                }
+                5 if &board[..3] == board3 => {
+                    let tr = combo_index(board[3], board[4]);
+                    let tbl = rivers[tr].get_or_init(|| {
+                        let b5 = [board3[0], board3[1], board3[2], board[3], board[4]];
+                        Box::new(build_river_strength_table(&b5))
+                    });
+                    Some(tbl.entries[ci])
+                }
+                _ => None,
+            },
         }
-        _ => unreachable!("board length must be 3, 4, or 5"),
-    };
-    let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
-    let ci = combo_index(map(hole[0]), map(hole[1]));
-    cell.get().expect("initialized").entries[ci]
+    }
 }
 
-/// Pre-warms the exact canonical strength table for `board` (in parallel for flop/turn) before a
-/// subgame resolve enters its traversal loop.
-pub fn warm_board(board: &[Card]) {
-    match board.len() {
-        5 => {
-            let b5 = [board[0], board[1], board[2], board[3], board[4]];
-            let (bkey, perm) = canonical_board_n(&b5);
-            let mut cb = [0u8; 5];
-            for i in 0..5 {
-                cb[i] = (b5[i] & !3) | perm[(b5[i] & 3) as usize];
-            }
-            let _ = get_or_init_table(river_cache(), RIVER_CACHE_CAP, bkey, || build_river_strength_table(&cb));
-        }
-        4 => {
-            let b4 = [board[0], board[1], board[2], board[3]];
-            let (bkey, perm) = canonical_board_n(&b4);
-            let mut cb = [0u8; 4];
-            for i in 0..4 {
-                cb[i] = (b4[i] & !3) | perm[(b4[i] & 3) as usize];
-            }
-            let _ = get_or_init_table(turn_cache(), TURN_CACHE_CAP, bkey, || build_turn_strength_table(&cb, true));
-        }
-        3 => {
-            let b3 = [board[0], board[1], board[2]];
-            let (bkey, perm) = canonical_board_n(&b3);
-            let mut cb = [0u8; 3];
-            for i in 0..3 {
-                cb[i] = (b3[i] & !3) | perm[(b3[i] & 3) as usize];
-            }
-            let _ = get_or_init_table(flop_cache(), FLOP_CACHE_CAP, bkey, || build_flop_strength_table(&cb, true));
-        }
-        _ => {}
+thread_local! {
+    static ACTIVE_SUBGAME: Cell<*const SubgameBoardCache> = const { Cell::new(std::ptr::null()) };
+}
+
+struct ActiveSubgameGuard {
+    prev: *const SubgameBoardCache,
+}
+
+impl Drop for ActiveSubgameGuard {
+    fn drop(&mut self) {
+        ACTIVE_SUBGAME.with(|c| c.set(self.prev));
     }
+}
+
+/// Bind `cache` on the current thread for the duration of `f` (panic-safe RAII guard).
+#[inline]
+pub fn with_subgame_cache<R>(cache: Option<&SubgameBoardCache>, f: impl FnOnce() -> R) -> R {
+    let ptr = cache.map_or(std::ptr::null(), |c| c as *const SubgameBoardCache);
+    let prev = ACTIVE_SUBGAME.with(|c| c.replace(ptr));
+    let _guard = ActiveSubgameGuard { prev };
+    f()
+}
+
+#[inline]
+fn active_board_strength(hole: [Card; 2], board: &[Card]) -> Option<ComboStrength> {
+    ACTIVE_SUBGAME.with(|cell| {
+        let ptr = cell.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `with_subgame_cache` binds a live `&SubgameBoardCache` for the exact dynamic
+        // scope of its closure and restores the previous pointer on drop (even during unwind).
+        unsafe { (*ptr).lookup(hole, board) }
+    })
 }
 
 #[inline]
@@ -796,12 +753,13 @@ fn sample_trinomial(w: f32, wt: f32, rng: &mut SmallRng) -> f64 {
 }
 
 /// A postflop hand's strength as a rank: 1 minus its equity against one random hand, over
-/// [`STRENGTH_RUNOUTS`] i.i.d. completions (sampled from the exact canonical per-board showdown
-/// distribution).
+/// [`STRENGTH_RUNOUTS`] i.i.d. completions (sampled from the exact per-board showdown table inside
+/// a subgame resolve, or direct stack-only MC for one-off calls outside a resolve).
 pub fn postflop_rank(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
     if (3..=5).contains(&board.len()) {
-        let entry = lookup_board_strength(hole, board);
-        return sample_trinomial(entry.w_any, entry.wt_any, rng);
+        if let Some(entry) = active_board_strength(hole, board) {
+            return sample_trinomial(entry.w_any, entry.wt_any, rng);
+        }
     }
     1.0 - equity_vs_random(hole, board, STRENGTH_RUNOUTS, rng)
 }
@@ -863,12 +821,65 @@ fn makes_a_pair(hole: [Card; 2], board: &[Card]) -> bool {
 /// Random holes drawn for one that makes a pair before [`postflop_rank_vs_pairs`] gives up on the board.
 const PAIR_DRAWS: usize = 400;
 
+/// Direct stack-only Monte Carlo `postflop_rank_vs_pairs` for one-off calls outside a subgame resolve
+/// (and as the reference implementation in equivalence tests).
+fn postflop_rank_vs_pairs_mc(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
+    let mut used = [false; 52];
+    for &c in hole.iter().chain(board) {
+        used[c as usize] = true;
+    }
+    let mut live = [0 as Card; 52];
+    let mut live_len = 0usize;
+    for c in 0..52u8 {
+        if !used[c as usize] {
+            live[live_len] = c;
+            live_len += 1;
+        }
+    }
+    let board_cat = category(board);
+    let mut won = 0.0;
+    let mut pick = [0 as Card; 7];
+    for _ in 0..STRENGTH_RUNOUTS {
+        let drawn = (0..PAIR_DRAWS).find_map(|_| {
+            let (a, b) = (live[rng.random_range(0..live_len)], live[rng.random_range(0..live_len)]);
+            (a != b && makes_a_pair_with_cat([a, b], board, board_cat)).then_some([a, b])
+        });
+        let Some(opp) = drawn else {
+            return 1.0 - equity_vs_random(hole, board, STRENGTH_RUNOUTS, rng);
+        };
+        let mut full = [0 as Card; 5];
+        full[..board.len()].copy_from_slice(board);
+        let mut n = board.len();
+        while n < 5 {
+            let c = live[rng.random_range(0..live_len)];
+            if !opp.contains(&c) && !full[board.len()..n].contains(&c) {
+                full[n] = c;
+                n += 1;
+            }
+        }
+        pick[..5].copy_from_slice(&full);
+        pick[5..].copy_from_slice(&hole);
+        let ours = eval7(&pick);
+        pick[5..].copy_from_slice(&opp);
+        let theirs = eval7(&pick);
+        won += match ours.cmp(&theirs) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Equal => 0.5,
+            std::cmp::Ordering::Less => 0.0,
+        };
+    }
+    1.0 - won / STRENGTH_RUNOUTS as f64
+}
+
 /// [`postflop_rank`] against a hand that makes a pair or better on the board instead of any hand; against any hand
 /// on a board where hardly any does (a straight or flush on the board that few holes beat with a better category).
-/// Uses the exact canonical per-board showdown distribution and matches the exact [`PAIR_DRAWS`] fallback probability.
+/// Uses the exact per-board showdown distribution inside a subgame resolve (matching the exact [`PAIR_DRAWS`]
+/// fallback probability) and direct stack-only MC outside a resolve.
 pub fn postflop_rank_vs_pairs(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
     debug_assert!((3..=5).contains(&board.len()));
-    let entry = lookup_board_strength(hole, board);
+    let Some(entry) = active_board_strength(hole, board) else {
+        return postflop_rank_vs_pairs_mc(hole, board, rng);
+    };
     if entry.pair_count == 0 {
         return sample_trinomial(entry.w_any, entry.wt_any, rng);
     }
@@ -1408,54 +1419,6 @@ mod tests {
         assert!(fold > 0.8, "folds a 60 bb raise {fold}");
     }
 
-    /// Original uncached Monte Carlo reference implementation of `postflop_rank_vs_pairs` for equivalence testing.
-    fn postflop_rank_vs_pairs_mc(hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
-        let mut used = [false; 52];
-        for &c in hole.iter().chain(board) {
-            used[c as usize] = true;
-        }
-        let mut live = [0 as Card; 52];
-        let mut live_len = 0usize;
-        for c in 0..52u8 {
-            if !used[c as usize] {
-                live[live_len] = c;
-                live_len += 1;
-            }
-        }
-        let mut won = 0.0;
-        let mut pick = [0 as Card; 7];
-        for _ in 0..STRENGTH_RUNOUTS {
-            let drawn = (0..PAIR_DRAWS).find_map(|_| {
-                let (a, b) = (live[rng.random_range(0..live_len)], live[rng.random_range(0..live_len)]);
-                (a != b && makes_a_pair([a, b], board)).then_some([a, b])
-            });
-            let Some(opp) = drawn else {
-                return 1.0 - equity_vs_random(hole, board, STRENGTH_RUNOUTS, rng);
-            };
-            let mut full = [0 as Card; 5];
-            full[..board.len()].copy_from_slice(board);
-            let mut n = board.len();
-            while n < 5 {
-                let c = live[rng.random_range(0..live_len)];
-                if !opp.contains(&c) && !full[board.len()..n].contains(&c) {
-                    full[n] = c;
-                    n += 1;
-                }
-            }
-            pick[..5].copy_from_slice(&full);
-            pick[5..].copy_from_slice(&hole);
-            let ours = eval7(&pick);
-            pick[5..].copy_from_slice(&opp);
-            let theirs = eval7(&pick);
-            won += match ours.cmp(&theirs) {
-                std::cmp::Ordering::Greater => 1.0,
-                std::cmp::Ordering::Equal => 0.5,
-                std::cmp::Ordering::Less => 0.0,
-            };
-        }
-        1.0 - won / STRENGTH_RUNOUTS as f64
-    }
-
     #[test]
     fn exact_board_strength_tables_conserve_probability_and_match_suit_isomorphism() {
         let boards = [
@@ -1474,8 +1437,9 @@ mod tests {
         let combos = all_combos();
         for bstr in boards {
             let board = parse_cards(bstr).expect("board parses");
-            warm_board(&board);
             let mapped_board: Vec<Card> = board.iter().map(|&c| map(c)).collect();
+            let cache = SubgameBoardCache::new(&board, true).expect("postflop cache");
+            let mapped_cache = SubgameBoardCache::new(&mapped_board, false).expect("mapped cache");
             let mut on_board = [false; 52];
             for &c in &board {
                 on_board[c as usize] = true;
@@ -1484,8 +1448,8 @@ mod tests {
                 if on_board[hole[0] as usize] || on_board[hole[1] as usize] {
                     continue;
                 }
-                let e = lookup_board_strength(hole, &board);
-                let em = lookup_board_strength([map(hole[0]), map(hole[1])], &mapped_board);
+                let e = cache.lookup(hole, &board).expect("hit");
+                let em = mapped_cache.lookup([map(hole[0]), map(hole[1])], &mapped_board).expect("mapped hit");
                 assert!((0.0..=1.0).contains(&e.w_any) && e.w_any <= e.wt_any && e.wt_any <= 1.0);
                 assert!((0.0..=1.0).contains(&e.w_pair) && e.w_pair <= e.wt_pair && e.wt_pair <= 1.0);
                 assert_eq!(e.pair_count, em.pair_count, "board {bstr}");
@@ -1538,83 +1502,86 @@ mod tests {
             let h = parse_cards(hstr).expect("hole");
             let hole = [h[0], h[1]];
             let board = parse_cards(bstr).expect("board");
-            let entry = lookup_board_strength(hole, &board);
+            let cache = SubgameBoardCache::new(&board, false).expect("postflop cache");
+            let entry = cache.lookup(hole, &board).expect("hit");
 
-            // 1) postflop_rank: exact vs MC reference vs fast sampler (mean & variance).
-            let mut sum_mc = 0.0;
-            let mut sq_mc = 0.0;
-            let mut sum_fast = 0.0;
-            let mut sq_fast = 0.0;
-            for _ in 0..CALLS {
-                let x = 1.0 - equity_vs_random(hole, &board, STRENGTH_RUNOUTS, &mut rng_mc);
-                let y = postflop_rank(hole, &board, &mut rng_fast);
-                sum_mc += x;
-                sq_mc += x * x;
-                sum_fast += y;
-                sq_fast += y * y;
-            }
-            total_rollouts += CALLS * STRENGTH_RUNOUTS;
-            let mean_mc = sum_mc / CALLS as f64;
-            let mean_fast = sum_fast / CALLS as f64;
-            let var_mc = (sq_mc / CALLS as f64 - mean_mc * mean_mc).max(1e-9);
-            let var_fast = (sq_fast / CALLS as f64 - mean_fast * mean_fast).max(1e-9);
-            let exact_any = 1.0 - (f64::from(entry.w_any) + 0.5 * f64::from(entry.wt_any - entry.w_any));
-            let se_mc = (var_mc / CALLS as f64).sqrt();
-            let se_diff = ((var_mc + var_fast) / CALLS as f64).sqrt();
-            assert!(
-                (exact_any - mean_mc).abs() <= 4.5 * se_mc + 1e-4,
-                "any exact vs MC on {hstr} | {bstr}: exact={exact_any:.5} mc={mean_mc:.5} se={se_mc:.5}"
-            );
-            assert!(
-                (mean_fast - mean_mc).abs() <= 4.5 * se_diff + 1e-4,
-                "any fast vs MC on {hstr} | {bstr}: fast={mean_fast:.5} mc={mean_mc:.5} se={se_diff:.5}"
-            );
-            assert!(
-                (var_fast.sqrt() - var_mc.sqrt()).abs() < 0.008,
-                "any sd mismatch on {hstr} | {bstr}: fast_sd={:.5} mc_sd={:.5}",
-                var_fast.sqrt(),
-                var_mc.sqrt()
-            );
-
-            // 2) postflop_rank_vs_pairs: MC reference vs fast sampler (mean & variance, including fallback).
-            let mut sum_mc_p = 0.0;
-            let mut sq_mc_p = 0.0;
-            let mut sum_fast_p = 0.0;
-            let mut sq_fast_p = 0.0;
-            for _ in 0..CALLS {
-                let x = postflop_rank_vs_pairs_mc(hole, &board, &mut rng_mc);
-                let y = postflop_rank_vs_pairs(hole, &board, &mut rng_fast);
-                sum_mc_p += x;
-                sq_mc_p += x * x;
-                sum_fast_p += y;
-                sq_fast_p += y * y;
-            }
-            total_rollouts += CALLS * STRENGTH_RUNOUTS;
-            let mean_mc_p = sum_mc_p / CALLS as f64;
-            let mean_fast_p = sum_fast_p / CALLS as f64;
-            let var_mc_p = (sq_mc_p / CALLS as f64 - mean_mc_p * mean_mc_p).max(1e-9);
-            let var_fast_p = (sq_fast_p / CALLS as f64 - mean_fast_p * mean_fast_p).max(1e-9);
-            let se_diff_p = ((var_mc_p + var_fast_p) / CALLS as f64).sqrt();
-            assert!(
-                (mean_fast_p - mean_mc_p).abs() <= 4.5 * se_diff_p + 1e-4,
-                "vs_pairs fast vs MC on {hstr} | {bstr} (pc={}): fast={mean_fast_p:.5} mc={mean_mc_p:.5} se={se_diff_p:.5}",
-                entry.pair_count
-            );
-            assert!(
-                (var_fast_p.sqrt() - var_mc_p.sqrt()).abs() < 0.008,
-                "vs_pairs sd mismatch on {hstr} | {bstr} (pc={}): fast_sd={:.5} mc_sd={:.5}",
-                entry.pair_count,
-                var_fast_p.sqrt(),
-                var_mc_p.sqrt()
-            );
-            if entry.pair_count > 48 {
-                let exact_pair = 1.0 - (f64::from(entry.w_pair) + 0.5 * f64::from(entry.wt_pair - entry.w_pair));
-                let se_mc_p = (var_mc_p / CALLS as f64).sqrt();
+            with_subgame_cache(Some(&cache), || {
+                // 1) postflop_rank: exact vs MC reference vs fast sampler (mean & variance).
+                let mut sum_mc = 0.0;
+                let mut sq_mc = 0.0;
+                let mut sum_fast = 0.0;
+                let mut sq_fast = 0.0;
+                for _ in 0..CALLS {
+                    let x = 1.0 - equity_vs_random(hole, &board, STRENGTH_RUNOUTS, &mut rng_mc);
+                    let y = postflop_rank(hole, &board, &mut rng_fast);
+                    sum_mc += x;
+                    sq_mc += x * x;
+                    sum_fast += y;
+                    sq_fast += y * y;
+                }
+                total_rollouts += CALLS * STRENGTH_RUNOUTS;
+                let mean_mc = sum_mc / CALLS as f64;
+                let mean_fast = sum_fast / CALLS as f64;
+                let var_mc = (sq_mc / CALLS as f64 - mean_mc * mean_mc).max(1e-9);
+                let var_fast = (sq_fast / CALLS as f64 - mean_fast * mean_fast).max(1e-9);
+                let exact_any = 1.0 - (f64::from(entry.w_any) + 0.5 * f64::from(entry.wt_any - entry.w_any));
+                let se_mc = (var_mc / CALLS as f64).sqrt();
+                let se_diff = ((var_mc + var_fast) / CALLS as f64).sqrt();
                 assert!(
-                    (exact_pair - mean_mc_p).abs() <= 4.5 * se_mc_p + 1e-4,
-                    "vs_pairs exact vs MC on {hstr} | {bstr}: exact={exact_pair:.5} mc={mean_mc_p:.5} se={se_mc_p:.5}"
+                    (exact_any - mean_mc).abs() <= 4.5 * se_mc + 1e-4,
+                    "any exact vs MC on {hstr} | {bstr}: exact={exact_any:.5} mc={mean_mc:.5} se={se_mc:.5}"
                 );
-            }
+                assert!(
+                    (mean_fast - mean_mc).abs() <= 4.5 * se_diff + 1e-4,
+                    "any fast vs MC on {hstr} | {bstr}: fast={mean_fast:.5} mc={mean_mc:.5} se={se_diff:.5}"
+                );
+                assert!(
+                    (var_fast.sqrt() - var_mc.sqrt()).abs() < 0.008,
+                    "any sd mismatch on {hstr} | {bstr}: fast_sd={:.5} mc_sd={:.5}",
+                    var_fast.sqrt(),
+                    var_mc.sqrt()
+                );
+
+                // 2) postflop_rank_vs_pairs: MC reference vs fast sampler (mean & variance, including fallback).
+                let mut sum_mc_p = 0.0;
+                let mut sq_mc_p = 0.0;
+                let mut sum_fast_p = 0.0;
+                let mut sq_fast_p = 0.0;
+                for _ in 0..CALLS {
+                    let x = postflop_rank_vs_pairs_mc(hole, &board, &mut rng_mc);
+                    let y = postflop_rank_vs_pairs(hole, &board, &mut rng_fast);
+                    sum_mc_p += x;
+                    sq_mc_p += x * x;
+                    sum_fast_p += y;
+                    sq_fast_p += y * y;
+                }
+                total_rollouts += CALLS * STRENGTH_RUNOUTS;
+                let mean_mc_p = sum_mc_p / CALLS as f64;
+                let mean_fast_p = sum_fast_p / CALLS as f64;
+                let var_mc_p = (sq_mc_p / CALLS as f64 - mean_mc_p * mean_mc_p).max(1e-9);
+                let var_fast_p = (sq_fast_p / CALLS as f64 - mean_fast_p * mean_fast_p).max(1e-9);
+                let se_diff_p = ((var_mc_p + var_fast_p) / CALLS as f64).sqrt();
+                assert!(
+                    (mean_fast_p - mean_mc_p).abs() <= 4.5 * se_diff_p + 1e-4,
+                    "vs_pairs fast vs MC on {hstr} | {bstr} (pc={}): fast={mean_fast_p:.5} mc={mean_mc_p:.5} se={se_diff_p:.5}",
+                    entry.pair_count
+                );
+                assert!(
+                    (var_fast_p.sqrt() - var_mc_p.sqrt()).abs() < 0.008,
+                    "vs_pairs sd mismatch on {hstr} | {bstr} (pc={}): fast_sd={:.5} mc_sd={:.5}",
+                    entry.pair_count,
+                    var_fast_p.sqrt(),
+                    var_mc_p.sqrt()
+                );
+                if entry.pair_count > 48 {
+                    let exact_pair = 1.0 - (f64::from(entry.w_pair) + 0.5 * f64::from(entry.wt_pair - entry.w_pair));
+                    let se_mc_p = (var_mc_p / CALLS as f64).sqrt();
+                    assert!(
+                        (exact_pair - mean_mc_p).abs() <= 4.5 * se_mc_p + 1e-4,
+                        "vs_pairs exact vs MC on {hstr} | {bstr}: exact={exact_pair:.5} mc={mean_mc_p:.5} se={se_mc_p:.5}"
+                    );
+                }
+            });
         }
         assert!(total_rollouts >= 2_000_000, "ran {total_rollouts} rollouts");
     }
