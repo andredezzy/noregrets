@@ -297,6 +297,18 @@ pub struct TrainConfig {
     /// Deal the traverser `hand.stack` and every other seat a Brasa player's stack
     /// ([`crate::brasa::stack_at`]) instead of `hand.stack` to everyone: the stacks the bot meets.
     pub brasa_stacks: bool,
+    /// `prune_threshold` is in chips per unit of the iteration's weight: an action is skipped once its regret is below
+    /// `prune_threshold` times the weight, and regrets are floored at twice that. Off, both are absolute, and with each
+    /// iteration weighing its index a regret of -3e8 is a single visit's loss of 0.15 chips at 2B iterations: the one
+    /// visit a rare infoset gets locks it on that sample's best action, and the traverser's own actions with any
+    /// negative regret are skipped in 95% of traversals, starving every line below them (BASELINES.md, 50 card
+    /// buckets at 1B; the squeezes r3 jammed with junk sat at 1 to 100 visits).
+    pub prune_per_weight: bool,
+    /// The iteration counted as the first: each iteration weighs `t - weight_from` (capped at `linear_cap`), and
+    /// pruning starts `prune_after` iterations past it. A run resumed under a new objective with `weight_from` at the
+    /// checkpoint's count restarts linear CFR there, the checkpoint's regrets and sums a prior: weighed by its absolute
+    /// index, the new run's first iteration counts as much as its last.
+    pub weight_from: u64,
 }
 
 impl Default for TrainConfig {
@@ -313,6 +325,8 @@ impl Default for TrainConfig {
             linear_cap: u64::MAX,
             rake_bp: 0,
             brasa_stacks: false,
+            prune_per_weight: false,
+            weight_from: 0,
         }
     }
 }
@@ -693,6 +707,8 @@ pub struct Trainer {
     /// run relearns them from zero, which costs variance, not bias.
     vr: bool,
     baselines: DashMap<InfoKey, Vec<f32>, ahash::RandomState>,
+    /// Each preflop infoset's visits (traverser, opponent) when counted ([`Trainer::with_preflop_visits`]).
+    preflop_visits: Option<DashMap<Vec<u8>, [u64; 2], ahash::RandomState>>,
 }
 
 const BASELINE_ALPHA: f32 = 0.5;
@@ -778,6 +794,7 @@ impl Trainer {
             rnr_opp: None,
             vr: false,
             baselines: DashMap::with_hasher(ahash::RandomState::new()),
+            preflop_visits: None,
         }
     }
 
@@ -839,12 +856,21 @@ impl Trainer {
         self
     }
 
-    /// The floor of the regrets of an infoset whose history is `depth` long.
-    fn regret_floor(&self, depth: usize) -> f64 {
+    /// The regret below which an action may be skipped, in an iteration of weight `weight`.
+    fn prune_threshold_at(&self, weight: f64) -> f64 {
+        if self.cfg.prune_per_weight {
+            self.cfg.prune_threshold * weight
+        } else {
+            self.cfg.prune_threshold
+        }
+    }
+
+    /// The floor of the regrets of an infoset whose history is `depth` long, in an iteration of weight `weight`.
+    fn regret_floor(&self, depth: usize, weight: f64) -> f64 {
         if self.plus && self.keep_negative_at != Some(depth) {
             0.0
         } else {
-            2.0 * self.cfg.prune_threshold
+            2.0 * self.prune_threshold_at(weight)
         }
     }
 
@@ -891,10 +917,11 @@ impl Trainer {
                     continue; // degenerate deal (e.g. blinds all-in, tiny stacks)
                 }
                 hand.set_rake(self.cfg.rake_bp);
-                let weight = t.min(self.cfg.linear_cap) as f64;
+                let since = t.saturating_sub(self.cfg.weight_from);
+                let weight = since.min(self.cfg.linear_cap) as f64;
                 // Pluribus mode decides pruning once per traversal; the
                 // per-action mode keeps prune_ok on and rolls per action.
-                let prune_ok = t > self.cfg.prune_after
+                let prune_ok = since > self.cfg.prune_after
                     && (!self.cfg.pluribus_prune || rng.random::<f64>() < self.cfg.prune_prob);
                 let model_opp = self
                     .rnr
@@ -1018,6 +1045,16 @@ impl Trainer {
             &heap_key
         };
 
+        if let Some(visits) = &self.preflop_visits {
+            if h.street() == Street::Preflop {
+                let i = usize::from(p != traverser);
+                match visits.get_mut(key) {
+                    Some(mut v) => v[i] += 1,
+                    None => visits.entry(key.to_vec()).or_insert([0, 0])[i] += 1,
+                }
+            }
+        }
+
         // Snapshot sigma without holding the shard lock during recursion.
         let mut sigma_buf = [0.0f64; MAX_ACTS];
         let mut regrets_buf = [0.0f64; MAX_ACTS];
@@ -1061,8 +1098,9 @@ impl Trainer {
             let pluribus = self.cfg.pluribus_prune;
             let mut explore = [true; MAX_ACTS];
             if prune_ok && !(pluribus && h.street() == Street::River) {
+                let threshold = self.prune_threshold_at(weight);
                 for (e, &r) in explore.iter_mut().zip(regrets) {
-                    *e = r >= self.cfg.prune_threshold
+                    *e = r >= threshold
                         || (!pluribus && rng.random::<f64>() >= self.cfg.prune_prob);
                 }
             }
@@ -1097,7 +1135,7 @@ impl Trainer {
                 node_util += sigma[i] * utils[i];
             }
 
-            let floor = self.regret_floor(hist.len());
+            let floor = self.regret_floor(hist.len(), weight);
             self.nodes.update(key, |regret, _| {
                 for i in 0..acts.len() {
                     if explore[i] {
@@ -1276,7 +1314,7 @@ impl Trainer {
             *u = self.leaf_rollout(h, &bp_hist, &bs, traverser, lc, model, rng);
             node_util += sigma[b] * *u;
         }
-        let floor = self.regret_floor(hist.len());
+        let floor = self.regret_floor(hist.len(), weight);
         self.nodes.update(&key, |regret, _| {
             for (r, &u) in regret.iter_mut().zip(&utils) {
                 *r = (*r + weight * (u - node_util)).max(floor);
@@ -1380,6 +1418,25 @@ impl Trainer {
     /// Scales every infoset's strategy sums by `factor` (see `train --strat-discount`).
     pub fn discount_strategy(&self, factor: f64) {
         self.nodes.for_each_mut(|_, strat| strat.iter_mut().for_each(|s| *s *= factor));
+    }
+
+    /// Scales every infoset's regrets by `factor` (see `train --regret-discount`): the current strategies stay, and
+    /// the iterations to come move them that much sooner.
+    pub fn discount_regrets(&self, factor: f64) {
+        self.nodes.for_each_mut(|regret, _| regret.iter_mut().for_each(|r| *r *= factor));
+    }
+
+    /// Counts, from here on, each preflop infoset's visits: as the traverser, and as an opponent ([`Trainer::preflop_visits`]).
+    pub fn with_preflop_visits(mut self, count: bool) -> Self {
+        self.preflop_visits = count.then(|| DashMap::with_hasher(ahash::RandomState::new()));
+        self
+    }
+
+    /// Each preflop infoset's visits since [`Trainer::with_preflop_visits`]: its key, then its visits as the traverser
+    /// (each one a regret update of every action explored) and as an opponent (one action sampled, the strategy sums
+    /// updated outside a traversal against the model).
+    pub fn preflop_visits(&self) -> Vec<(Vec<u8>, [u64; 2])> {
+        self.preflop_visits.as_ref().map_or_else(Vec::new, |m| m.iter().map(|e| (e.key().clone(), *e.value())).collect())
     }
 
     /// Snapshot mode: add every postflop infoset's current regret-matching
@@ -2192,6 +2249,40 @@ mod tests {
         assert!(aa_call[1] > 0.8, "AA should call a shove, got {:.3}", aa_call[1]);
         let btn_aa = t.avg_strategy(aa, &[]).expect("root AA visited");
         assert!(btn_aa[0] < 0.1, "button must not fold AA, got {:.3}", btn_aa[0]);
+    }
+
+    /// The share of infosets holding an action the next traverser visit would skip, after `iters` iterations run
+    /// from `at` iterations, under `prune_per_weight` with the threshold `threshold`.
+    fn prunable_share_late(prune_per_weight: bool, threshold: f64, weight_from: u64, iters: u64) -> f64 {
+        let mut t = push_fold_trainer();
+        t.cfg.prune_after = 0;
+        t.cfg.pluribus_prune = true;
+        t.cfg.prune_per_weight = prune_per_weight;
+        t.cfg.prune_threshold = threshold;
+        t.cfg.weight_from = weight_from;
+        let at = 1_500_000_000;
+        t.iters_done.store(at, Ordering::Relaxed);
+        t.run(iters, &|_| {});
+        let cut = if prune_per_weight { threshold * (at + iters - weight_from) as f64 } else { threshold };
+        let (mut prunable, mut all) = (0usize, 0usize);
+        t.nodes.for_each(|_, regret, _| {
+            if regret.iter().any(|&r| r != 0.0) {
+                all += 1;
+                prunable += usize::from(regret.iter().any(|&r| r < cut));
+            }
+        });
+        prunable as f64 / all as f64
+    }
+
+    /// Late in a long run each iteration weighs ~1.5e9: an absolute threshold of -3e8 chips is crossed by one visit's
+    /// loss of a fifth of a chip, so most infosets a few hundred iterations meet already skip an action at their next
+    /// visit. Read per unit of weight, with the weights restarted, a threshold of ten stacks takes many visits' losses.
+    #[test]
+    fn late_in_a_run_one_visit_crosses_an_absolute_prune_threshold_and_not_one_per_unit_of_weight() {
+        let absolute = prunable_share_late(false, -3.0e8, 0, 300);
+        let per_weight = prunable_share_late(true, -1.0e4, 1_500_000_000, 300);
+        assert!(absolute > 0.5, "absolute threshold: {absolute:.2} of infosets prunable");
+        assert!(per_weight < 0.05, "per-weight threshold: {per_weight:.2} of infosets prunable");
     }
 
     /// Multiway-focused sampling is importance-weighted, so it must keep

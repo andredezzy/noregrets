@@ -155,6 +155,23 @@ enum Cmd {
         /// Worker threads (default: all cores).
         #[arg(long)]
         threads: Option<usize>,
+        /// Read --prune-threshold in chips per unit of the iteration's weight: an action is skipped once its regret
+        /// is below the threshold times the weight, and regrets are floored at twice that. Off, both are absolute,
+        /// and late in a long run one visit's loss of a fraction of a chip crosses them.
+        #[arg(long)]
+        prune_per_weight: bool,
+        /// On resume, count iteration weights from the checkpoint's count: linear CFR restarts there, the
+        /// checkpoint's regrets and strategy sums a prior (scale them with --regret-discount and --strat-discount).
+        #[arg(long, requires = "resume")]
+        restart_weights: bool,
+        /// On resume, scale every regret by this factor: the current strategies stay, and the iterations to come
+        /// move them sooner.
+        #[arg(long, default_value_t = 1.0, requires = "resume")]
+        regret_discount: f64,
+        /// Count each preflop infoset's visits during this run (as the traverser, as an opponent) and write them
+        /// here as `hex key<TAB>traverser<TAB>opponent` lines.
+        #[arg(long)]
+        count_preflop_visits: Option<String>,
     },
     /// Precompute every canonical flop/turn card bucket for the default
     /// abstraction into a table that `train --bucket-table` preloads.
@@ -552,6 +569,10 @@ fn main() {
             linear_cap,
             rake_bp,
             threads,
+            prune_per_weight,
+            restart_weights,
+            regret_discount,
+            count_preflop_visits,
         } => {
             if let Some(t) = threads {
                 rayon::ThreadPoolBuilder::new()
@@ -581,11 +602,12 @@ fn main() {
                 linear_cap,
                 rake_bp,
                 brasa_stacks,
+                prune_per_weight,
                 ..TrainConfig::default()
             };
             let trainer = match &resume {
                 Some(path) => {
-                    let t = Trainer::load_checkpoint(path, train_cfg)
+                    let mut t = Trainer::load_checkpoint(path, train_cfg)
                         .unwrap_or_else(|e| die(&format!("cannot load checkpoint {path}: {e}")));
                     println!(
                         "resumed from {path}: {} iterations, {} infosets",
@@ -595,6 +617,14 @@ fn main() {
                     if strat_discount != 1.0 {
                         t.discount_strategy(strat_discount);
                         println!("strategy sums scaled by {strat_discount}");
+                    }
+                    if regret_discount != 1.0 {
+                        t.discount_regrets(regret_discount);
+                        println!("regrets scaled by {regret_discount}");
+                    }
+                    if restart_weights {
+                        t.cfg.weight_from = t.iterations();
+                        println!("iteration weights restart at {}", t.cfg.weight_from);
                     }
                     if let Some(table_path) = &bucket_table {
                         let table = pluribus::abstraction::BucketTable::load(table_path)
@@ -701,7 +731,11 @@ fn main() {
                     Trainer::new(Arc::new(abs), train_cfg).with_rnr(rnr)
                 }
             }
-            .with_vr(vr_baseline);
+            .with_vr(vr_baseline)
+            .with_preflop_visits(count_preflop_visits.is_some());
+            if prune_per_weight {
+                println!("pruning threshold {prune_threshold} chips per unit of weight, regrets floored at twice that");
+            }
 
             println!(
                 "training {players}-max, {iters} iterations, menu {menu:?}, pruning {}, \
@@ -757,6 +791,17 @@ fn main() {
                 iters as f64 / secs,
                 trainer.node_count()
             );
+            if let Some(path) = &count_preflop_visits {
+                let visits = trainer.preflop_visits();
+                let text: String = visits
+                    .iter()
+                    .map(|(k, [own, opp])| {
+                        format!("{}\t{own}\t{opp}\n", k.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                    })
+                    .collect();
+                std::fs::write(path, text).unwrap_or_else(|e| die(&format!("cannot write {path}: {e}")));
+                println!("preflop visits of {} infosets written to {path}", visits.len());
+            }
             let strategies = trainer
                 .save_blueprint(&out)
                 .unwrap_or_else(|e| die(&format!("blueprint save failed: {e}")));
