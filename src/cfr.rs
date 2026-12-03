@@ -938,6 +938,9 @@ impl Trainer {
         sampler: Option<&RootSampler<'_>>,
     ) -> Duration {
         let search = clock.enter(&budget);
+        if self.rnr.is_some() && !root.board().is_empty() {
+            crate::brasa::warm_board(root.board());
+        }
         let n = root.num_players();
         let hero = self.spine.as_ref().map_or(root.to_act(), |s| s.hero);
         while self.iterations() < budget.iters {
