@@ -86,6 +86,10 @@ pub struct Hand {
     /// facing the bet behind callers can size it against the pot before their calls ([`crate::brasa::Model`]'s
     /// `size_before_calls`).
     called: u32,
+    /// The players in (not folded) when the street's current bet was made, the bettor among them; 0 before anyone
+    /// bets on it. A player facing a bet into three after the third folded is still facing a multiway bet
+    /// ([`crate::brasa::Model`]'s `facing_table_at_bet_from`).
+    live_at_bet: u8,
     terminal: bool,
     /// The house's cut of every contested pot, in basis points (500 = 5%); 0 trains and plays rake free.
     rake_bp: u32,
@@ -137,6 +141,7 @@ impl Hand {
             n_raises: 0,
             aggressor: None,
             called: 0,
+            live_at_bet: 0,
             terminal: false,
             rake_bp: 0,
         };
@@ -203,6 +208,7 @@ impl Hand {
                     self.n_raises = self.n_raises.saturating_add(1);
                     self.aggressor = Some(p);
                     self.called = 0;
+                    self.live_at_bet = self.live_count() as u8;
                     self.acted[p] = true;
                 }
             },
@@ -447,6 +453,7 @@ impl Hand {
         self.n_raises = 0;
         self.aggressor = None;
         self.called = 0;
+        self.live_at_bet = 0;
         self.acted = [false; MAX_PLAYERS];
 
         let can_act = (0..self.n)
@@ -520,6 +527,10 @@ impl Hand {
     /// the street before it, whoever called ahead.
     pub fn called(&self) -> u32 {
         self.called
+    }
+    /// The players in when the street's current bet was made (0 before anyone bets on it).
+    pub fn live_at_bet(&self) -> usize {
+        usize::from(self.live_at_bet)
     }
     #[allow(dead_code)]
     pub fn hand_commit(&self, p: usize) -> u32 {
