@@ -176,6 +176,157 @@ pub fn eval_hole_board(hole: &[Card; 2], board: &[Card]) -> u32 {
     eval7(&cards)
 }
 
+#[inline(always)]
+fn hi_bit(mask: u16) -> u32 {
+    debug_assert_ne!(mask, 0);
+    15 - mask.leading_zeros()
+}
+
+struct EvalLuts {
+    straight: [u8; 8192],
+    top5: [u32; 8192],
+}
+
+fn eval_luts() -> &'static EvalLuts {
+    static LUTS: std::sync::OnceLock<EvalLuts> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut straight = [0u8; 8192];
+        let mut top5 = [0u32; 8192];
+        for mask in 0..8192usize {
+            let m = mask as u16;
+            if let Some(h) = straight_high(m) {
+                straight[mask] = (h as u8) + 1;
+            }
+            let mut tops = [0u32; 5];
+            let n = top_ranks(m, 5, &mut tops);
+            top5[mask] = pack(CAT_HIGH, &tops[..n]);
+        }
+        EvalLuts { straight, top5 }
+    })
+}
+
+/// Precomputed 5-card board state for fast bit-exact 7-card evaluation of all 1,081 hole combos
+/// on a fixed 5-card board. Returns the exact same `u32` as [`eval7`].
+#[derive(Clone, Copy)]
+pub struct Board5Eval {
+    luts: &'static EvalLuts,
+    suit_masks: [u16; 4],
+    /// `0..4` if a suit has >= 3 cards on the board (the only suit that can make a flush), else `4`.
+    flush_suit: u8,
+    m1: u16,
+    m2: u16,
+    m3: u16,
+    m4: u16,
+}
+
+impl Board5Eval {
+    #[inline]
+    pub fn new(board5: &[Card; 5]) -> Self {
+        let mut suit_masks = [0u16; 4];
+        let mut suit_counts = [0u8; 4];
+        let (mut m1, mut m2, mut m3, mut m4) = (0u16, 0u16, 0u16, 0u16);
+        for &c in board5 {
+            let b = 1u16 << rank(c);
+            let s = suit(c) as usize;
+            suit_masks[s] |= b;
+            suit_counts[s] += 1;
+            m4 |= m3 & b;
+            m3 |= m2 & b;
+            m2 |= m1 & b;
+            m1 |= b;
+        }
+        let mut flush_suit = 4u8;
+        for (s, &cnt) in suit_counts.iter().enumerate() {
+            if cnt >= 3 {
+                flush_suit = s as u8;
+                break;
+            }
+        }
+        Board5Eval { luts: eval_luts(), suit_masks, flush_suit, m1, m2, m3, m4 }
+    }
+
+    #[inline(always)]
+    pub fn eval(&self, c0: Card, c1: Card) -> u32 {
+        let luts = self.luts;
+        let b0 = 1u16 << rank(c0);
+        let b1 = 1u16 << rank(c1);
+
+        if self.flush_suit < 4 {
+            let fs = self.flush_suit;
+            let mut sm = self.suit_masks[fs as usize];
+            if suit(c0) == fs {
+                sm |= b0;
+            }
+            if suit(c1) == fs {
+                sm |= b1;
+            }
+            if sm.count_ones() >= 5 {
+                let sh = luts.straight[sm as usize];
+                if sh != 0 {
+                    return (CAT_STRAIGHT_FLUSH << 20) | ((u32::from(sh) - 1) << 16);
+                }
+                return (CAT_FLUSH << 20) | luts.top5[sm as usize];
+            }
+        }
+
+        let mut m4 = self.m4 | (self.m3 & b0);
+        let mut m3 = self.m3 | (self.m2 & b0);
+        let mut m2 = self.m2 | (self.m1 & b0);
+        let mut m1 = self.m1 | b0;
+
+        m4 |= m3 & b1;
+        m3 |= m2 & b1;
+        m2 |= m1 & b1;
+        m1 |= b1;
+
+        if m4 != 0 {
+            let q = hi_bit(m4);
+            let k = hi_bit(m1 & !(1u16 << q));
+            return (CAT_QUADS << 20) | (q << 16) | (k << 12);
+        }
+
+        if m3 != 0 {
+            let t = hi_bit(m3);
+            let rem_p = m2 & !(1u16 << t);
+            if rem_p != 0 {
+                let p = hi_bit(rem_p);
+                return (CAT_FULL_HOUSE << 20) | (t << 16) | (p << 12);
+            }
+        }
+
+        let sh = luts.straight[m1 as usize];
+        if sh != 0 {
+            return (CAT_STRAIGHT << 20) | ((u32::from(sh) - 1) << 16);
+        }
+
+        if m3 != 0 {
+            let t = hi_bit(m3);
+            let k = m1 & !(1u16 << t);
+            let k1 = hi_bit(k);
+            let k2 = hi_bit(k & !(1u16 << k1));
+            return (CAT_TRIPS << 20) | (t << 16) | (k1 << 12) | (k2 << 8);
+        }
+
+        if m2 != 0 {
+            let p1 = hi_bit(m2);
+            let rem2 = m2 & !(1u16 << p1);
+            if rem2 != 0 {
+                let p2 = hi_bit(rem2);
+                let k = hi_bit(m1 & !((1u16 << p1) | (1u16 << p2)));
+                return (CAT_TWO_PAIR << 20) | (p1 << 16) | (p2 << 12) | (k << 8);
+            }
+            let k = m1 & !(1u16 << p1);
+            let k1 = hi_bit(k);
+            let k = k & !(1u16 << k1);
+            let k2 = hi_bit(k);
+            let k3 = hi_bit(k & !(1u16 << k2));
+            return (CAT_PAIR << 20) | (p1 << 16) | (k1 << 12) | (k2 << 8) | (k3 << 4);
+        }
+
+        luts.top5[m1 as usize]
+    }
+}
+
 pub fn category(value: u32) -> u32 {
     value >> 20
 }
@@ -343,6 +494,46 @@ mod tests {
                     b
                 );
                 assert_eq!(category(fa) as u64, na >> 40, "category mismatch: {:?}", a);
+            }
+        }
+    }
+
+    #[test]
+    fn board5_eval_is_bit_exact_with_eval7() {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(1337);
+        let mut deck = crate::cards::fresh_deck();
+        let combos = crate::search::all_combos();
+        // Test 60 diverse boards (including monotone, paired, quads-on-board, wheel-possible, rainbow)
+        // across all 1,081 legal hole combos (>64,000 hands total).
+        let fixed_boards = [
+            "Ah Kh Qh Jh 2c",
+            "5s 6s 7s 8s 9s",
+            "As Ad Ac Ah 2d",
+            "Ks Kd Kh 7c 7d",
+            "2c 3d 4h 5s Ac",
+            "9c 9d 4s 4h 2c",
+        ];
+        let mut boards: Vec<[Card; 5]> = fixed_boards
+            .iter()
+            .map(|s| crate::cards::parse_cards(s).unwrap().try_into().unwrap())
+            .collect();
+        for _ in 0..54 {
+            deck.shuffle(&mut rng);
+            boards.push(deck[..5].try_into().unwrap());
+        }
+        for b5 in boards {
+            let mut on_board = [false; 52];
+            for &c in &b5 {
+                on_board[c as usize] = true;
+            }
+            let fast = Board5Eval::new(&b5);
+            for &c in &combos {
+                if on_board[c[0] as usize] || on_board[c[1] as usize] {
+                    continue;
+                }
+                let ref_val = eval7(&[c[0], c[1], b5[0], b5[1], b5[2], b5[3], b5[4]]);
+                let fast_val = fast.eval(c[0], c[1]);
+                assert_eq!(fast_val, ref_val, "mismatch on board {b5:?} hole {c:?}");
             }
         }
     }

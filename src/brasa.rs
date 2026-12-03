@@ -9,11 +9,14 @@
 use crate::abstraction::{preflop_bucket, AbsAction, Abstraction};
 use crate::cards::{rank, suit, Card};
 use crate::engine::{Hand, PlayerAction, Street};
-use crate::eval::eval7;
+use crate::eval::{eval7, Board5Eval};
+use crate::search::{all_combos, combo_index, NUM_COMBOS};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// The rates and read noises a Brasa player acts by. Preflop, they are moment-matched in the simulator: a simulated
 /// table's raise, call and fold shares by position and raise faced sit within a point of those of Brasa's players.
@@ -521,6 +524,649 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     }
 }
 
+/// What a Brasa player at `h` decides by, without its cards: the spot [`intent_by`] reads, for [`chances`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub street: Street,
+    /// Nothing to call: the big blind's option preflop, an unbet street postflop.
+    pub can_check: bool,
+    /// Preflop: the raises so far and the bet faced, in big blinds (the engine's chips over the big blind).
+    pub raises: u8,
+    pub bet_bb: u32,
+    /// Preflop facing a raise with its or the raiser's chips under [`SHORT_STACK_BB`]: it may shove any two cards.
+    pub short: bool,
+    /// Postflop: more than two players still in the hand.
+    pub multiway: bool,
+    /// Postflop facing a bet: the chips to call (capped at stack), the pot before this bet (`pot - to_call`),
+    /// and the chips already called on this street before our turn (for `Model::size_before_calls`).
+    pub call: f64,
+    pub pot_before_bet: f64,
+    pub called: f64,
+    /// Postflop facing a bet: whether the bet is the bot's, and whether the player put chips in on the street before.
+    pub vs_bot: bool,
+    pub committed: bool,
+}
+
+impl Spot {
+    /// The spot of the player to act at `h`, against the bot's seat `bot`, as [`intent_by`] reads it.
+    pub fn of(h: &Hand, bot: usize) -> Spot {
+        let p = h.to_act();
+        let bb = h.big_blind();
+        let raises = h.n_raises();
+        let chips = |s: usize| h.stack(s) + h.hand_commit(s);
+        let short = h.street() == Street::Preflop
+            && h.aggressor().filter(|_| raises > 0).is_some_and(|a| chips(p).min(chips(a)) < SHORT_STACK_BB * bb);
+        let bet = f64::from(h.to_call());
+        let call = bet.min(f64::from(h.stack(p)));
+        Spot {
+            street: h.street(),
+            can_check: h.can_check(),
+            raises,
+            bet_bb: h.current_bet() / bb,
+            short,
+            multiway: h.live_count() > 2,
+            call,
+            pot_before_bet: f64::from(h.pot()) - bet,
+            called: f64::from(h.called()),
+            vs_bot: h.aggressor() == Some(bot),
+            committed: h.street_commit(p) > 0,
+        }
+    }
+
+    /// The facing-bet size bucket as `m` reads it, honoring `m.size_before_calls`.
+    pub fn size_for(&self, m: &Model) -> usize {
+        let called = if m.size_before_calls { self.called } else { 0.0 };
+        size_bucket(self.call / (self.pot_before_bet - called).max(1.0))
+    }
+}
+
+/// The standard normal's distribution function (Abramowitz and Stegun 7.1.26, within 1.5e-7).
+fn phi(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * (x.abs() / std::f64::consts::SQRT_2));
+    let y = 1.0
+        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t + 0.254_829_592)
+            * t
+            * (-(x * x) / 2.0).exp();
+    if x >= 0.0 {
+        0.5 * (1.0 + y)
+    } else {
+        0.5 * (1.0 - y)
+    }
+}
+
+/// The chance a read of `value` with normal noise `noise` falls below `t`.
+fn read_below(t: f64, value: f64, noise: f64) -> f64 {
+    if noise <= 0.0 {
+        return f64::from(u8::from(value < t));
+    }
+    phi((t - value) / noise)
+}
+
+/// A hole's chances against what it is ranked against, per runout: (win, tie).
+pub type Outcome = (f64, f64);
+
+/// The shares won a postflop read is one minus: 0, half a runout, ..., all [`STRENGTH_RUNOUTS`] (a tie half a win).
+const HALF_RUNOUTS: usize = 2 * STRENGTH_RUNOUTS + 1;
+
+/// For each share won, the chance its read (one minus the share, raised to `power`, plus the noise) falls below `t`.
+fn read_table(t: f64, power: f64, noise: f64) -> [f64; HALF_RUNOUTS] {
+    std::array::from_fn(|i| read_below(t, (1.0 - i as f64 / (HALF_RUNOUTS - 1) as f64).powf(power), noise))
+}
+
+/// The chance a postflop read falls below the threshold `table` was made for ([`read_table`]), for a hole of
+/// per-runout chances `o` over [`STRENGTH_RUNOUTS`] runouts: k wins and j ties in each of their 16!/(k! j! rest!) orders.
+fn postflop_below(table: &[f64; HALF_RUNOUTS], o: Outcome) -> f64 {
+    const N: usize = STRENGTH_RUNOUTS;
+    static WAYS: OnceLock<Vec<f64>> = OnceLock::new();
+    let ways = WAYS.get_or_init(|| {
+        let fact = |x: usize| (1..=x).fold(1.0, |a, i| a * i as f64);
+        (0..=N)
+            .flat_map(|k| {
+                (0..=N).map(move |j| {
+                    if k + j <= N {
+                        fact(N) / (fact(k) * fact(j) * fact(N - k - j))
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect()
+    });
+    let (win, tie) = (o.0.clamp(0.0, 1.0), o.1.clamp(0.0, 1.0));
+    let loss = (1.0 - win - tie).max(0.0);
+    let pow = |x: f64| -> [f64; N + 1] {
+        let mut v = [1.0; N + 1];
+        for i in 1..=N {
+            v[i] = v[i - 1] * x;
+        }
+        v
+    };
+    let (pw, pt, pl) = (pow(win), pow(tie), pow(loss));
+    let mut acc = 0.0;
+    for k in 0..=N {
+        for j in 0..=(N - k) {
+            acc += ways[k * (N + 1) + j] * pw[k] * pt[j] * pl[N - k - j] * table[2 * k + j];
+        }
+    }
+    acc
+}
+
+/// [`chances`] at one spot for many holes: the spot's thresholds and read tables made once.
+pub struct Chances {
+    preflop: bool,
+    /// Preflop: (fold, raise) thresholds, the shove share, the noise; postflop the read tables.
+    pre: (f64, f64, f64, f64),
+    check: bool,
+    pairs: bool,
+    guess: f64,
+    cont: f64,
+    low: f64,
+    guess_raises: bool,
+    cont_table: [f64; HALF_RUNOUTS],
+    low_table: [f64; HALF_RUNOUTS],
+}
+
+impl Chances {
+    pub fn new(m: &Model, spot: &Spot) -> Chances {
+        let blank = [0.0; HALF_RUNOUTS];
+        if spot.street == Street::Preflop {
+            if spot.can_check {
+                return Chances {
+                    preflop: true,
+                    pre: (f64::INFINITY, m.bb_raise, 0.0, m.preflop_noise),
+                    check: true,
+                    pairs: false,
+                    guess: 0.0,
+                    cont: 0.0,
+                    low: 0.0,
+                    guess_raises: false,
+                    cont_table: blank,
+                    low_table: blank,
+                };
+            }
+            let (raise, cont) = if spot.raises == 0 {
+                m.unopened
+            } else {
+                let z = RAISE_SIZES_BB.iter().position(|&b| spot.bet_bb < b).unwrap_or(RAISE_SIZES_BB.len());
+                m.facing_raise[(usize::from(spot.raises) - 1).min(1)][z]
+            };
+            let shove = if spot.short { m.short_shove } else { 0.0 };
+            return Chances {
+                preflop: true,
+                pre: (cont, raise.min(cont), shove, m.preflop_noise),
+                check: false,
+                pairs: false,
+                guess: 0.0,
+                cont: 0.0,
+                low: 0.0,
+                guess_raises: false,
+                cont_table: blank,
+                low_table: blank,
+            };
+        }
+        let table = usize::from(spot.multiway);
+        let st = match spot.street {
+            Street::Flop => 0,
+            Street::Turn => 1,
+            _ => 2,
+        };
+        if spot.can_check {
+            let bet = m.unbet[table][st].iter().sum::<f64>();
+            return Chances {
+                preflop: false,
+                pre: (0.0, 0.0, 0.0, 0.0),
+                check: true,
+                pairs: false,
+                guess: 0.0,
+                cont: bet,
+                low: bet,
+                guess_raises: false,
+                cont_table: read_table(bet, m.postflop_power, m.unbet_noise),
+                low_table: blank,
+            };
+        }
+        let facing = match &m.facing_reraised {
+            Some(reraised) if spot.committed => reraised,
+            _ if spot.vs_bot => &m.facing_bot,
+            _ => &m.facing,
+        };
+        let z = spot.size_for(m);
+        let (raise, cont) = facing[table][st][z];
+        let low = raise.min(cont);
+        let noise = m.facing_noise[z];
+        Chances {
+            preflop: false,
+            pre: (0.0, 0.0, 0.0, 0.0),
+            check: false,
+            pairs: z >= m.range_from,
+            guess: m.facing_guess[z],
+            cont,
+            low,
+            guess_raises: z < m.guess_calls_from,
+            cont_table: read_table(cont, m.postflop_power, noise),
+            low_table: read_table(low, m.postflop_power, noise),
+        }
+    }
+
+    /// The chance of each move for a hole of preflop rank `pre` and, postflop, per-runout chances `any` and `pairs`.
+    pub fn of(&self, pre: f64, any: Outcome, pairs: Outcome) -> [f64; 3] {
+        if self.preflop {
+            let (cont, low, shove, noise) = self.pre;
+            if self.check {
+                let raise = read_below(low, pre, noise);
+                return [1.0 - raise, 0.0, raise];
+            }
+            let fold = 1.0 - read_below(cont, pre, noise);
+            let raised = read_below(low, pre, noise);
+            return [(1.0 - shove) * fold, (1.0 - shove) * (1.0 - fold - raised).max(0.0), shove + (1.0 - shove) * raised];
+        }
+        if self.check {
+            let bet = postflop_below(&self.cont_table, any);
+            return [1.0 - bet, 0.0, bet];
+        }
+        let o = if self.pairs { pairs } else { any };
+        let g = self.guess;
+        let fold = 1.0 - ((1.0 - g) * postflop_below(&self.cont_table, o) + g * self.cont.clamp(0.0, 1.0));
+        let guessed = if self.guess_raises { self.low.clamp(0.0, 1.0) } else { 0.0 };
+        let raised = (1.0 - g) * postflop_below(&self.low_table, o) + g * guessed;
+        [fold, (1.0 - fold - raised).max(0.0), raised]
+    }
+}
+
+/// The chance of each of a Brasa player's three moves at `spot` with a hole of preflop rank `pre` ([`preflop_rank`])
+/// and, postflop, its per-runout chances `any` against one random hand and `pairs` against a hand that makes a pair
+/// ([`board_reads`]): [fold, or check with nothing to call; check or call; bet or raise]. The closed form of
+/// [`intent_by`]'s noisy read, for weighing a player's holes by what it did ([`Chances`] for many holes).
+pub fn chances(m: &Model, spot: &Spot, pre: f64, any: Outcome, pairs: Outcome) -> [f64; 3] {
+    Chances::new(m, spot).of(pre, any, pairs)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SweepAcc {
+    w_any: u32,
+    t_any: u32,
+    w_pair: u32,
+    t_pair: u32,
+}
+
+fn makes_a_pair_with_cat(hole: [Card; 2], board: &[Card], board_cat: u32) -> bool {
+    let mut all = [0 as Card; 7];
+    all[..board.len()].copy_from_slice(board);
+    all[board.len()..board.len() + 2].copy_from_slice(&hole);
+    let cat = category(&all[..board.len() + 2]);
+    let pocket = rank(hole[0]) == rank(hole[1]);
+    let hits = hole.iter().any(|&c| board.iter().any(|&b| rank(b) == rank(c)));
+    match cat {
+        0 => false,
+        1 | 2 => pocket || hits || board_cat == 0,
+        3 => pocket || hits,
+        _ => !(board.len() == 5 && board_cat >= 4 && cat == board_cat),
+    }
+}
+
+/// Exact O(N log N) showdown sweep for all 1,081 legal combos on 5-card `board5`.
+fn sweep_river_5(board5: &[Card; 5], is_pair: &[bool; NUM_COMBOS], acc: &mut [SweepAcc; NUM_COMBOS]) {
+    let combos = all_combos();
+    let mut on_board = [false; 52];
+    for &c in board5 {
+        on_board[c as usize] = true;
+    }
+    let mut active = [(0u32, 0u16); 1081];
+    let mut n_active = 0usize;
+    let b_eval = Board5Eval::new(board5);
+    for (ci, c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        active[n_active] = (b_eval.eval(c[0], c[1]), ci as u16);
+        n_active += 1;
+    }
+    debug_assert_eq!(n_active, 1081);
+    active.sort_unstable_by_key(|&(v, _)| v);
+
+    let mut below_total = 0u32;
+    let mut card_below = [0u32; 52];
+    let mut pair_below_total = 0u32;
+    let mut pair_card_below = [0u32; 52];
+
+    let mut card_group = [0u32; 52];
+    let mut pair_card_group = [0u32; 52];
+
+    let mut g_lo = 0usize;
+    while g_lo < n_active {
+        let val = active[g_lo].0;
+        let mut g_hi = g_lo + 1;
+        while g_hi < n_active && active[g_hi].0 == val {
+            g_hi += 1;
+        }
+        let group_total = (g_hi - g_lo) as u32;
+        let mut pair_group_total = 0u32;
+        for &(_, ci_u16) in &active[g_lo..g_hi] {
+            let ci = ci_u16 as usize;
+            let c = combos[ci];
+            card_group[c[0] as usize] += 1;
+            card_group[c[1] as usize] += 1;
+            if is_pair[ci] {
+                pair_group_total += 1;
+                pair_card_group[c[0] as usize] += 1;
+                pair_card_group[c[1] as usize] += 1;
+            }
+        }
+        for &(_, ci_u16) in &active[g_lo..g_hi] {
+            let ci = ci_u16 as usize;
+            let c = combos[ci];
+            let (c0, c1) = (c[0] as usize, c[1] as usize);
+            let a = &mut acc[ci];
+            a.w_any += below_total - card_below[c0] - card_below[c1];
+            a.t_any += group_total + 1 - card_group[c0] - card_group[c1];
+            a.w_pair += pair_below_total - pair_card_below[c0] - pair_card_below[c1];
+            a.t_pair += pair_group_total + u32::from(is_pair[ci]) - pair_card_group[c0] - pair_card_group[c1];
+        }
+        below_total += group_total;
+        pair_below_total += pair_group_total;
+        for &(_, ci_u16) in &active[g_lo..g_hi] {
+            let ci = ci_u16 as usize;
+            let c = combos[ci];
+            let (c0, c1) = (c[0] as usize, c[1] as usize);
+            card_below[c0] += 1;
+            card_below[c1] += 1;
+            card_group[c0] = 0;
+            card_group[c1] = 0;
+            if is_pair[ci] {
+                pair_card_below[c0] += 1;
+                pair_card_below[c1] += 1;
+                pair_card_group[c0] = 0;
+                pair_card_group[c1] = 0;
+            }
+        }
+        g_lo = g_hi;
+    }
+}
+
+fn root_pair_info(board: &[Card]) -> ([bool; NUM_COMBOS], [u16; NUM_COMBOS]) {
+    let combos = all_combos();
+    let mut on_board = [false; 52];
+    for &c in board {
+        on_board[c as usize] = true;
+    }
+    let board_cat = category(board);
+    let mut is_pair = [false; NUM_COMBOS];
+    let mut pair_total = 0u16;
+    let mut pair_card = [0u16; 52];
+    for (ci, &c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        if makes_a_pair_with_cat(c, board, board_cat) {
+            is_pair[ci] = true;
+            pair_total += 1;
+            pair_card[c[0] as usize] += 1;
+            pair_card[c[1] as usize] += 1;
+        }
+    }
+    let mut pair_count = [0u16; NUM_COMBOS];
+    for (ci, &c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        pair_count[ci] = pair_total + u16::from(is_pair[ci]) - pair_card[c[0] as usize] - pair_card[c[1] as usize];
+    }
+    (is_pair, pair_count)
+}
+
+/// Exact suit-canonical form of a postflop board: returns `(cache_key, canon_cards, len, suit_map)` where
+/// `suit_map[orig_suit] = canon_suit` is a bijection on `0..4`. Remapping any combo through `suit_map` preserves
+/// all showdown and pair-making outcomes identically.
+fn canonicalize_board(board: &[Card]) -> (u64, [Card; 5], usize, [u8; 4]) {
+    let mut count = [0u8; 4];
+    let mut mask = [0u16; 4];
+    for &c in board {
+        let s = suit(c) as usize;
+        count[s] += 1;
+        mask[s] |= 1u16 << rank(c);
+    }
+    let mut suits = [0u8, 1, 2, 3];
+    suits.sort_by(|&a, &b| {
+        let sa = (count[a as usize], mask[a as usize]);
+        let sb = (count[b as usize], mask[b as usize]);
+        sb.cmp(&sa).then_with(|| a.cmp(&b))
+    });
+    let mut suit_map = [0u8; 4];
+    for (canon, &orig) in suits.iter().enumerate() {
+        suit_map[orig as usize] = canon as u8;
+    }
+    let mut canon = [0 as Card; 5];
+    let len = board.len().min(5);
+    for (i, &c) in board[..len].iter().enumerate() {
+        canon[i] = rank(c) * 4 + suit_map[suit(c) as usize];
+    }
+    canon[..len].sort_unstable();
+    let mut key = (len as u64) << 40;
+    for (i, &c) in canon[..len].iter().enumerate() {
+        key |= u64::from(c) << (i * 8);
+    }
+    (key, canon, len, suit_map)
+}
+
+/// Compact per-combo `(any_win, any_tie, pair_win, pair_tie)` table on a canonical postflop board.
+struct BoardReadsTable {
+    entries: Box<[(f32, f32, f32, f32); NUM_COMBOS]>,
+}
+
+/// Exact per-runout outcomes `(any, pairs)` for all 1,326 hole combos on a fixed postflop board,
+/// backed by a bounded suit-canonical cache (max 1,024 boards, ~21 MB RAM).
+#[derive(Clone)]
+pub struct BoardReads {
+    table: Arc<BoardReadsTable>,
+    suit_map: [u8; 4],
+}
+
+impl BoardReads {
+    /// Exact `(any, pairs)` per-runout `(win, tie)` outcomes for `hole` on this board.
+    #[inline]
+    pub fn get(&self, hole: [Card; 2]) -> (Outcome, Outcome) {
+        let c0 = rank(hole[0]) * 4 + self.suit_map[suit(hole[0]) as usize];
+        let c1 = rank(hole[1]) * 4 + self.suit_map[suit(hole[1]) as usize];
+        let e = self.table.entries[combo_index(c0, c1)];
+        ((f64::from(e.0), f64::from(e.1)), (f64::from(e.2), f64::from(e.3)))
+    }
+}
+
+/// Dedicated small Rayon pool for cold postflop `board_reads_cached` sweeps so incoming HTTP requests
+/// never stall waiting behind saturated global-pool CFR resolves. When `rayon::current_num_threads() <= 1`
+/// (e.g. cloud sims running one thread per worker), sweeps run sequentially with zero extra threads.
+fn board_reads_pool() -> Option<&'static rayon::ThreadPool> {
+    if rayon::current_num_threads() <= 1 {
+        return None;
+    }
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(4))
+            .thread_name(|i| format!("brasa-reads-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn build_board_reads_table(board: &[Card]) -> BoardReadsTable {
+    let (is_pair, pair_count) = root_pair_info(board);
+    let mut on_board = [false; 52];
+    for &c in board {
+        on_board[c as usize] = true;
+    }
+    let rem: Vec<Card> = (0..52u8).filter(|&c| !on_board[c as usize]).collect();
+    let (acc, any_denom, pair_runouts_per_opp, opp_total) = match board.len() {
+        5 => {
+            let b5 = [board[0], board[1], board[2], board[3], board[4]];
+            let mut local = Box::new([SweepAcc::default(); NUM_COMBOS]);
+            sweep_river_5(&b5, &is_pair, &mut local);
+            (local, 990.0, 1.0, 990.0)
+        }
+        4 => {
+            let b4 = [board[0], board[1], board[2], board[3]];
+            let run_turn = || {
+                rem.par_iter()
+                    .fold(
+                        || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                        |mut local, &r| {
+                            sweep_river_5(&[b4[0], b4[1], b4[2], b4[3], r], &is_pair, &mut local);
+                            local
+                        },
+                    )
+                    .reduce(
+                        || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                        |mut a, b| {
+                            for i in 0..NUM_COMBOS {
+                                a[i].w_any += b[i].w_any;
+                                a[i].t_any += b[i].t_any;
+                                a[i].w_pair += b[i].w_pair;
+                                a[i].t_pair += b[i].t_pair;
+                            }
+                            a
+                        },
+                    )
+            };
+            let acc = match board_reads_pool() {
+                Some(pool) => pool.install(run_turn),
+                None => {
+                    let mut local = Box::new([SweepAcc::default(); NUM_COMBOS]);
+                    for &r in &rem {
+                        sweep_river_5(&[b4[0], b4[1], b4[2], b4[3], r], &is_pair, &mut local);
+                    }
+                    local
+                }
+            };
+            // 46 river cards avoid hole * 990 opp combos = 45,540; 44 river cards avoid hole U opp; C(46,2)=1035 opp combos.
+            (acc, 45_540.0, 44.0, 1_035.0)
+        }
+        3 => {
+            let b3 = [board[0], board[1], board[2]];
+            let n = rem.len();
+            let run_flop = || {
+                (0..n)
+                    .into_par_iter()
+                    .fold(
+                        || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                        |mut local, i| {
+                            let t = rem[i];
+                            for &r in &rem[i + 1..] {
+                                sweep_river_5(&[b3[0], b3[1], b3[2], t, r], &is_pair, &mut local);
+                            }
+                            local
+                        },
+                    )
+                    .reduce(
+                        || Box::new([SweepAcc::default(); NUM_COMBOS]),
+                        |mut a, b| {
+                            for i in 0..NUM_COMBOS {
+                                a[i].w_any += b[i].w_any;
+                                a[i].t_any += b[i].t_any;
+                                a[i].w_pair += b[i].w_pair;
+                                a[i].t_pair += b[i].t_pair;
+                            }
+                            a
+                        },
+                    )
+            };
+            let acc = match board_reads_pool() {
+                Some(pool) => pool.install(run_flop),
+                None => {
+                    let mut local = Box::new([SweepAcc::default(); NUM_COMBOS]);
+                    for i in 0..n {
+                        let t = rem[i];
+                        for &r in &rem[i + 1..] {
+                            sweep_river_5(&[b3[0], b3[1], b3[2], t, r], &is_pair, &mut local);
+                        }
+                    }
+                    local
+                }
+            };
+            // C(47,2)=1081 opp combos * C(45,2)=990 unordered (t,r) pairs = 1,070,190; 990 pairs avoid hole U opp.
+            (acc, 1_070_190.0, 990.0, 1_081.0)
+        }
+        _ => return BoardReadsTable { entries: Box::new([(0.0, 0.0, 0.0, 0.0); NUM_COMBOS]) },
+    };
+
+    let combos = all_combos();
+    let mut entries = Box::new([(0.0f32, 0.0f32, 0.0f32, 0.0f32); NUM_COMBOS]);
+    for (ci, c) in combos.iter().enumerate() {
+        if on_board[c[0] as usize] || on_board[c[1] as usize] {
+            continue;
+        }
+        let a = acc[ci];
+        let any_w = f64::from(a.w_any) / any_denom;
+        let any_t = f64::from(a.t_any) / any_denom;
+        let pc = pair_count[ci];
+        let pair_share = f64::from(pc) / opp_total;
+        let gives_up = pc == 0
+            || 1.0 - (1.0 - (1.0 - pair_share).powi(PAIR_DRAWS as i32)).powi(STRENGTH_RUNOUTS as i32) > 0.5;
+        let (pair_w, pair_t) = if gives_up {
+            (any_w, any_t)
+        } else {
+            let pd = f64::from(pc) * pair_runouts_per_opp;
+            (f64::from(a.w_pair) / pd, f64::from(a.t_pair) / pd)
+        };
+        entries[ci] = (any_w as f32, any_t as f32, pair_w as f32, pair_t as f32);
+    }
+    BoardReadsTable { entries }
+}
+
+const BOARD_READS_CACHE_CAP: usize = 1024;
+
+struct BoardReadsCache {
+    map: HashMap<u64, Arc<BoardReadsTable>>,
+    order: VecDeque<u64>,
+}
+
+/// Exact cached per-runout outcomes for every combo on `board` (flop, turn, or river), canonicalized across
+/// suit permutations and card orders. Bounded FIFO cache of 1,024 canonical boards (~21 MB max RAM).
+pub fn board_reads_cached(board: &[Card]) -> BoardReads {
+    static CACHE: OnceLock<RwLock<BoardReadsCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        RwLock::new(BoardReadsCache {
+            map: HashMap::with_capacity(BOARD_READS_CACHE_CAP),
+            order: VecDeque::with_capacity(BOARD_READS_CACHE_CAP),
+        })
+    });
+    let (key, canon, len, suit_map) = canonicalize_board(board);
+    if let Ok(guard) = cache.read() {
+        if let Some(table) = guard.map.get(&key) {
+            return BoardReads { table: Arc::clone(table), suit_map };
+        }
+    }
+    let table = Arc::new(build_board_reads_table(&canon[..len]));
+    if let Ok(mut guard) = cache.write() {
+        let g = &mut *guard;
+        let out = if let Some(existing) = g.map.get(&key) {
+            Arc::clone(existing)
+        } else {
+            g.map.insert(key, Arc::clone(&table));
+            g.order.push_back(key);
+            while g.map.len() > BOARD_READS_CACHE_CAP {
+                if let Some(old) = g.order.pop_front() {
+                    g.map.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            table
+        };
+        return BoardReads { table: out, suit_map };
+    }
+    BoardReads { table, suit_map }
+}
+
+/// The per-runout chances a Brasa player reads its hole by on `board`, for each of `combos`: against one random hand
+/// ([`postflop_rank`]) and against a random hand that makes a pair ([`postflop_rank_vs_pairs`]), exact over every
+/// runout of the board and every opponent's hole. A combo touching the board gets none; on a board where so few holes
+/// make a pair that the player's read would give up on them, the second is the first.
+pub fn board_reads(combos: &[[Card; 2]], board: &[Card]) -> (Vec<Outcome>, Vec<Outcome>) {
+    let reads = board_reads_cached(board);
+    combos.iter().map(|&c| reads.get(c)).unzip()
+}
+
 /// The abstract raise on `acts` whose concrete total lands nearest `target`, or check/call when
 /// the menu has none.
 fn nearest_raise(h: &Hand, acts: &[AbsAction], abs: &Abstraction, target: u32) -> AbsAction {
@@ -912,5 +1558,144 @@ mod tests {
         let (fold, _, _) = shares(&huge, 400);
         assert!(call > 0.5, "calls a 2.5 bb raise {call}");
         assert!(fold > 0.8, "folds a 60 bb raise {fold}");
+    }
+
+    /// [`chances`] at `h` for the player to act, against 20,000 of [`intent_by`]'s draws.
+    fn chances_match_draws(m: &Model, h: &Hand, bot: usize) {
+        let p = h.to_act();
+        let hole = h.hole(p);
+        let (any, pairs) = if h.street() == Street::Preflop {
+            ((0.0, 0.0), (0.0, 0.0))
+        } else {
+            board_reads_cached(h.board()).get(hole)
+        };
+        let closed = chances(m, &Spot::of(h, bot), preflop_rank(hole), any, pairs);
+        let mut rng = SmallRng::seed_from_u64(41);
+        let n = 20_000;
+        let mut drawn = [0.0; 3];
+        for _ in 0..n {
+            let k = match intent_by(m, h, bot, &mut rng) {
+                Intent::Fold => 0,
+                Intent::CheckCall if h.can_check() => 0,
+                Intent::CheckCall => 1,
+                Intent::RaiseTo(_) => 2,
+            };
+            drawn[k] += 1.0 / f64::from(n);
+        }
+        assert!((closed.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{closed:?}");
+        for k in 0..3 {
+            assert!(
+                (closed[k] - drawn[k]).abs() < 0.02,
+                "{:?} {hole:?}: closed {closed:?}, drawn {drawn:?}",
+                h.street()
+            );
+        }
+    }
+
+    #[test]
+    fn a_players_chance_of_each_move_in_closed_form_matches_its_draws() {
+        let m = Model::default();
+        // preflop: first in, facing a small raise and a huge one, the big blind's option, a short stack facing a raise
+        chances_match_draws(&m, &deal("Ts 8d"), NO_BOT);
+        chances_match_draws(&m, &deal("As Kd"), NO_BOT);
+        let mut small = deal("Ts 8d");
+        small.apply(PlayerAction::RaiseTo(250));
+        for _ in 0..2 {
+            small.apply(PlayerAction::Fold);
+        }
+        chances_match_draws(&m, &small, NO_BOT);
+        let mut huge = deal("Qs Qd");
+        huge.apply(PlayerAction::RaiseTo(6000));
+        for _ in 0..2 {
+            huge.apply(PlayerAction::Fold);
+        }
+        chances_match_draws(&m, &huge, NO_BOT);
+        let mut option = deal("9c 9d");
+        while !(option.to_act() == 2 && option.can_check()) {
+            option.apply(PlayerAction::CheckCall);
+        }
+        chances_match_draws(&m, &option, NO_BOT);
+        let cards = parse_cards("7c 2d").expect("cards parse");
+        let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+        deck.insert(6, cards[0]);
+        deck.insert(7, cards[1]);
+        let deck: [u8; 52] = deck.try_into().expect("52 cards");
+        let cfg = HandConfig { num_players: 6, stack: 100_000, ..HandConfig::default() };
+        let mut short = Hand::new_with_stacks(&cfg, 3, deck, &[10_000, 10_000, 10_000, 2_000, 10_000, 10_000]);
+        while short.to_act() != 0 {
+            short.apply(PlayerAction::Fold);
+        }
+        short.apply(PlayerAction::RaiseTo(300));
+        while short.to_act() != 3 {
+            short.apply(PlayerAction::Fold);
+        }
+        assert!(Spot::of(&short, NO_BOT).short);
+        chances_match_draws(&m, &short, NO_BOT);
+        // postflop: an unbet flop, small/pot/huge bets, vs_bot, and behind a caller with size_before_calls=true
+        let unbet = {
+            let cards = parse_cards("9h 8h Ad Qd Kc 9c 2d").expect("cards parse");
+            let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+            for (i, &c) in cards.iter().enumerate() {
+                deck.insert(i, c);
+            }
+            let deck: [u8; 52] = deck.try_into().expect("52 cards");
+            let cfg = HandConfig { num_players: 2, stack: 100_000, ..HandConfig::default() };
+            let mut h = Hand::new(&cfg, 0, deck);
+            h.apply(PlayerAction::CheckCall);
+            h.apply(PlayerAction::CheckCall);
+            assert!(h.street() == Street::Flop && h.can_check());
+            h
+        };
+        chances_match_draws(&m, &unbet, NO_BOT);
+        for (hole, bet) in [("9h 8h", 60), ("9h 8h", 200), ("Ks 4s", 200), ("7s 3h", 2000), ("Kh 9h", 2000)] {
+            let h = facing_flop_bet_with(hole, bet);
+            chances_match_draws(&m, &h, NO_BOT);
+            chances_match_draws(&m, &h, h.aggressor().expect("someone bet"));
+        }
+        // size_before_calls: behind a caller, a 4-pot bet (1200 into 300) is size 4 (3-6 pots) when size_before_calls=true
+        // vs size 1 (0.4-0.8 pots) when false. Verify Chances::new matches intent_by for both flags.
+        let behind = facing_flop_bet_behind_a_caller("Ks 4s", 1200);
+        chances_match_draws(&m, &behind, NO_BOT);
+        let m_sbc = Model { size_before_calls: true, ..m.clone() };
+        assert_ne!(Spot::of(&behind, NO_BOT).size_for(&m), Spot::of(&behind, NO_BOT).size_for(&m_sbc));
+        chances_match_draws(&m_sbc, &behind, NO_BOT);
+    }
+
+    #[test]
+    fn cached_canonical_board_reads_matches_direct_sweep_across_suit_isomorphisms() {
+        let combos = all_combos();
+        // Test flop, turn, and river (including paired and two-tone boards) against suit-permuted & reordered boards.
+        let cases = [
+            ("Ks 9s 2h", "2c 9d Kd", [2u8, 3, 1, 0]),
+            ("Kh Ks 7d 2s", "7c Kd 2h Kh", [3u8, 2, 0, 1]),
+            ("Ah Qh 9h 4c 2d", "2s 4h 9d Qd Ad", [1u8, 3, 0, 2]),
+        ];
+        for (b1_s, b2_s, _) in cases {
+            let b1 = parse_cards(b1_s).expect("b1");
+            let b2 = parse_cards(b2_s).expect("b2");
+            let direct1 = build_board_reads_table(&b1);
+            let cached1 = board_reads_cached(&b1);
+            let cached2 = board_reads_cached(&b2);
+            // Both boards must resolve to the exact same canonical cache entry (Arc::ptr_eq).
+            assert!(Arc::ptr_eq(&cached1.table, &cached2.table), "{b1_s} and {b2_s} should share canonical table");
+            for (ci, &c) in combos.iter().enumerate() {
+                let d = direct1.entries[ci];
+                let (any, pairs) = cached1.get(c);
+                assert!((any.0 - f64::from(d.0)).abs() < 1e-6, "{b1_s} {c:?} any.0");
+                assert!((any.1 - f64::from(d.1)).abs() < 1e-6, "{b1_s} {c:?} any.1");
+                assert!((pairs.0 - f64::from(d.2)).abs() < 1e-6, "{b1_s} {c:?} pairs.0");
+                assert!((pairs.1 - f64::from(d.3)).abs() < 1e-6, "{b1_s} {c:?} pairs.1");
+            }
+            // Verify cached2 also matches direct sweep on b2.
+            let direct2 = build_board_reads_table(&b2);
+            for (ci, &c) in combos.iter().enumerate() {
+                let d = direct2.entries[ci];
+                let (any, pairs) = cached2.get(c);
+                assert!((any.0 - f64::from(d.0)).abs() < 1e-6, "{b2_s} {c:?} any.0");
+                assert!((any.1 - f64::from(d.1)).abs() < 1e-6, "{b2_s} {c:?} any.1");
+                assert!((pairs.0 - f64::from(d.2)).abs() < 1e-6, "{b2_s} {c:?} pairs.0");
+                assert!((pairs.1 - f64::from(d.3)).abs() < 1e-6, "{b2_s} {c:?} pairs.1");
+            }
+        }
     }
 }
