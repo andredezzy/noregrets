@@ -219,6 +219,9 @@ pub struct SearchDist {
     pub probs: Vec<f64>,
     pub source: SearchSource,
     pub work: Option<SearchWork>,
+    /// The hero's value of each action in chips, from the hand's start, where the answer computed them (the exact best
+    /// response to the model); None elsewhere.
+    pub values: Option<Vec<f64>>,
 }
 
 impl Default for SearchParams {
@@ -457,7 +460,7 @@ impl Policy {
         round: Option<&RoundRoot>,
         rng: &mut SmallRng,
     ) -> SearchDist {
-        let solved = |acts, probs, source| SearchDist { acts, probs, source, work: None };
+        let solved = |acts, probs, source| SearchDist { acts, probs, source, work: None, values: None };
         let blueprint = |rng: &mut SmallRng| {
             let (a, p) = self.blueprint_dist(shadow, hist, rng);
             solved(a, p, SearchSource::Blueprint)
@@ -477,7 +480,7 @@ impl Policy {
                     let abs = if menu == self.abs.cfg.menu { self.abs.clone() } else { Arc::new(self.abs.with_menu(menu)) };
                     let m = params.brasa.unwrap_or_else(crate::brasa::model);
                     if let Some(br) = crate::model_br::best_response(real, &abs, m, tr.seat_weights(villain)) {
-                        return solved(br.acts, br.probs, SearchSource::ExactModel);
+                        return SearchDist { values: Some(br.values), ..solved(br.acts, br.probs, SearchSource::ExactModel) };
                     }
                 }
             }
@@ -569,6 +572,7 @@ impl Policy {
         let resolved = |acts, probs, solver: &crate::cfr::Trainer, waited| SearchDist {
             acts,
             probs,
+            values: None,
             source: SearchSource::Resolve,
             work: Some(SearchWork {
                 iterations: solver.iterations(),
