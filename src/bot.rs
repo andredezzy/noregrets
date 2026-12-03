@@ -286,14 +286,19 @@ impl Policy {
 
     /// Solve multiway subgames over `buckets` postflop card buckets
     /// (equity quantiles; exact per-board on the river) instead of the
-    /// blueprint's.
+    /// blueprint's. Inherits `self.abs.memo_bound()` so `search_abs` never
+    /// leaves `river_boards` or bucket caches unbounded in long-running servers.
     pub fn with_search_buckets(mut self, buckets: Option<u16>) -> Self {
         self.search_abs = buckets.map(|b| {
-            Arc::new(Abstraction::new(AbsConfig {
+            let abs = Abstraction::new(AbsConfig {
                 postflop_buckets: b,
                 cache_cap: 4_000_000,
                 ..self.abs.cfg.clone()
-            }))
+            });
+            Arc::new(match self.abs.memo_bound() {
+                Some(bound) => abs.with_memo_bound(bound),
+                None => abs,
+            })
         });
         self
     }
@@ -853,6 +858,23 @@ mod tests {
             cache_cap: 100_000,
             ..AbsConfig::default()
         })
+    }
+
+    #[test]
+    fn with_search_buckets_inherits_memo_bound() {
+        let bound = crate::abstraction::MemoBound { buckets: 50_000, river_boards: 2_000 };
+        let abs = Arc::new(abs_small().with_memo_bound(bound));
+        let bp = Blueprint {
+            strategies: crate::cfr::StrategyMap::default(),
+            iterations: 1,
+            num_players: 6,
+            abs_cfg: abs.cfg.clone(),
+            centroids: None,
+        };
+        let policy = Policy::new(bp, abs).with_search_buckets(Some(32));
+        let sabs = policy.search_abs.as_ref().expect("search_abs created");
+        assert_eq!(sabs.cfg.postflop_buckets, 32);
+        assert_eq!(sabs.memo_bound(), Some(bound));
     }
 
     #[test]
