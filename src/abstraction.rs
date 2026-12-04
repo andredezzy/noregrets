@@ -13,6 +13,7 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Pot-fraction bet sizes, in percent of (pot + amount to call).
@@ -361,11 +362,11 @@ pub struct Abstraction {
     /// Exact-key memo (hot path: one packed-u64 lookup per visit). The
     /// memos are shared with the copies `with_menu` makes, whose buckets are
     /// the same.
-    cache: Arc<DashMap<u64, u16, ahash::RandomState>>,
+    cache: Arc<Memo>,
     /// Suit-canonical memo, consulted only on exact-cache misses so the
     /// expensive Monte Carlo work runs once per isomorphism class (up to
     /// 24 suit relabelings share one entry).
-    canon: Arc<DashMap<u64, u16, ahash::RandomState>>,
+    canon: Arc<Memo>,
     /// Exact river buckets, one table per suit-canonical BOARD covering
     /// every hole combo at once (O(N) sweep, ~1326 evals per board). The
     /// canonical river-board space is ~134k entries, so this converges to
@@ -377,6 +378,44 @@ pub struct Abstraction {
     /// How many entries each memo holds before it starts over (`with_memo_bound`). None keeps
     /// every river table and stops the exact and canonical memos at `cfg.cache_cap`.
     memo_bound: Option<MemoBound>,
+}
+
+/// A bucket memo and its entry count. The count is kept beside the map because `DashMap::len`
+/// read-locks every shard (512 on a 96-vCPU VM): called on each memo miss, once the exact memo
+/// was full, it took 97% of a 96-thread training run's CPU (pt2, 2026-12-04). A clear racing an
+/// insert can leave the count a few entries off; the cap and bound it guards are soft.
+struct Memo {
+    map: DashMap<u64, u16, ahash::RandomState>,
+    len: AtomicUsize,
+}
+
+impl Memo {
+    fn new() -> Self {
+        Memo {
+            map: DashMap::with_hasher(ahash::RandomState::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<u16> {
+        self.map.get(&key).map(|b| *b)
+    }
+
+    fn insert(&self, key: u64, b: u16) {
+        if self.map.insert(key, b).is_none() {
+            self.len.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        self.map.clear();
+        self.len.store(0, Ordering::Relaxed);
+    }
+
+    /// The entries counted, without locking the map.
+    fn counted(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
 }
 
 /// The most entries each bucket memo of an [`Abstraction`] holds, for a process that buckets new
@@ -401,8 +440,8 @@ impl Abstraction {
         Abstraction {
             cfg,
             centroids,
-            cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
-            canon: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
+            cache: Arc::new(Memo::new()),
+            canon: Arc::new(Memo::new()),
             river_boards: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             strat: None,
             memo_bound: None,
@@ -499,7 +538,7 @@ impl Abstraction {
 
     /// The canonical bucket cache as (key, bucket) pairs, for saving.
     pub fn canon_entries(&self) -> Vec<(u64, u16)> {
-        self.canon.iter().map(|e| (*e.key(), *e.value())).collect()
+        self.canon.map.iter().map(|e| (*e.key(), *e.value())).collect()
     }
 
     /// Preload the canonical bucket cache (from `canon_entries`).
@@ -658,13 +697,12 @@ impl Abstraction {
             return self.river_bucket(hole, board);
         }
         let key = pack_cards_key(hole, board);
-        if let Some(b) = self.cache.get(&key) {
-            return *b;
+        if let Some(b) = self.cache.get(key) {
+            return b;
         }
         // Miss: fold suit-isomorphic variants onto one canonical entry.
         let ckey = canonical_cards_key(hole, board);
-        if let Some(b) = self.canon.get(&ckey) {
-            let b = *b;
+        if let Some(b) = self.canon.get(ckey) {
             self.remember(&self.cache, key, b);
             return b;
         }
@@ -721,15 +759,15 @@ impl Abstraction {
 
     /// Keeps `b` as `key`'s bucket in `memo`: up to `cfg.cache_cap` entries, or, under a memo
     /// bound, starting the memo over once it holds the bound.
-    fn remember(&self, memo: &DashMap<u64, u16, ahash::RandomState>, key: u64, b: u16) {
+    fn remember(&self, memo: &Memo, key: u64, b: u16) {
         match self.memo_bound {
             Some(bound) => {
-                if memo.len() >= bound.buckets {
+                if memo.counted() >= bound.buckets {
                     memo.clear();
                 }
                 memo.insert(key, b);
             }
-            None if memo.len() < self.cfg.cache_cap => {
+            None if memo.counted() < self.cfg.cache_cap => {
                 memo.insert(key, b);
             }
             None => {}
@@ -796,7 +834,7 @@ impl Abstraction {
 
     #[allow(dead_code)]
     pub fn cache_len(&self) -> usize {
-        self.cache.len()
+        self.cache.map.len()
     }
 
     #[allow(dead_code)]
@@ -806,7 +844,7 @@ impl Abstraction {
 
     #[allow(dead_code)]
     pub fn canon_len(&self) -> usize {
-        self.canon.len()
+        self.canon.map.len()
     }
 }
 
