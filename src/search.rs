@@ -200,6 +200,12 @@ impl RangeTracker {
         }
     }
 
+    /// A seat's tracked range: every combo (as `all_combos` lists them) with
+    /// its unnormalized weight, read only.
+    pub fn range(&self, seat: usize) -> impl Iterator<Item = ([Card; 2], f64)> + '_ {
+        self.combos.iter().copied().zip(self.weights[seat].iter().copied())
+    }
+
     /// Sample hole cards for every non-folded seat from the tracked ranges,
     /// avoiding the board and each other. Folded seats stay `None` (their
     /// dead cards are drawn uniformly by the engine). Falls back to `None`
