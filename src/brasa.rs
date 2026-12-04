@@ -506,7 +506,7 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let bb = h.big_blind();
     if h.street() == Street::Preflop {
         if let Some(types) = &m.preflop_types {
-            return types.intent(h, rng);
+            return types.intent(h, bot, rng);
         }
         let r = if m.preflop_guess > 0.0 && rng.random::<f64>() < m.preflop_guess {
             rng.random::<f64>().powf(m.preflop_power)
