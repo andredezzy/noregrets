@@ -2261,7 +2261,7 @@ mod tests {
         trained.run(20_000, &|_| {});
         let abs = trained.abs.clone();
         let reads_against = |blueprint: Blueprint| {
-            let leaf = LeafCfg { blueprint: Arc::new(blueprint), abs: abs.clone(), limit: Street::Flop, root: None };
+            let leaf = LeafCfg { blueprint: Arc::new(blueprint), abs: abs.clone(), limit: Street::Flop, root: None, frozen: false };
             let solver = Trainer::new(abs.clone(), trained.cfg.clone());
             let mut rng = SmallRng::seed_from_u64(7);
             for _ in 0..500 {
