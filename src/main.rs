@@ -523,6 +523,15 @@ enum Cmd {
         #[arg(long)]
         out: String,
     },
+    /// Compare two blueprints by content, whatever order their files hold them in: the infosets
+    /// only one has, and among shared ones how many play the same strategy bit for bit, and how far
+    /// the rest are (total variation). Exits 0 only when they are identical.
+    Diff {
+        #[arg(long)]
+        a: String,
+        #[arg(long)]
+        b: String,
+    },
     /// Print blueprint statistics.
     Inspect {
         #[arg(long, default_value = "blueprint.bin")]
@@ -1391,6 +1400,42 @@ fn main() {
             let bp = Blueprint::load(&blueprint).unwrap_or_else(|e| die(&format!("cannot load {blueprint}: {e}")));
             bp.save_mapped(&out).unwrap_or_else(|e| die(&format!("cannot write {out}: {e}")));
             println!("{out}: {} infosets, mapped in place", bp.strategies.len());
+        }
+
+        Cmd::Diff { a, b } => {
+            let load = |p: &str| Blueprint::load(p).unwrap_or_else(|e| die(&format!("cannot load {p}: {e}")));
+            let (ba, bb) = (load(&a), load(&b));
+            let (mut only_a, mut same, mut differ, mut other_len) = (0u64, 0u64, 0u64, 0u64);
+            let (mut tv_sum, mut tv_max) = (0f64, 0f64);
+            for (k, pa) in ba.strategies.iter() {
+                match bb.strategies.get(&k) {
+                    None => only_a += 1,
+                    Some(pb) if pb.len() != pa.len() => other_len += 1,
+                    Some(pb) if pb == pa => same += 1,
+                    Some(pb) => {
+                        differ += 1;
+                        let tv = 0.5 * pa.iter().zip(pb).map(|(x, y)| (x - y).abs() as f64).sum::<f64>();
+                        tv_sum += tv;
+                        tv_max = tv_max.max(tv);
+                    }
+                }
+            }
+            let only_b = bb.strategies.keys().filter(|k| ba.strategies.get(k).is_none()).count();
+            println!(
+                "a {} infosets ({} iterations), b {} ({} iterations): only in a {only_a}, only in b {only_b}, shared with \
+                 another action count {other_len}, the same {same}, different {differ} (total variation mean {:.6}, max {:.6})",
+                ba.strategies.len(),
+                ba.iterations,
+                bb.strategies.len(),
+                bb.iterations,
+                if differ > 0 { tv_sum / differ as f64 } else { 0.0 },
+                tv_max
+            );
+            let identical = only_a == 0 && only_b == 0 && other_len == 0 && differ == 0 && ba.iterations == bb.iterations;
+            println!("{}", if identical { "identical" } else { "different" });
+            if !identical {
+                std::process::exit(1);
+            }
         }
 
         Cmd::Inspect { blueprint } => {
