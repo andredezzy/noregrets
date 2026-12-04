@@ -2221,7 +2221,12 @@ mod tests {
         t.cfg.prune_after = 1_000; // prune almost from the start
         t.cfg.prune_threshold = -1.0; // ...anything with negative regret
         t.cfg.pluribus_prune = true;
-        t.run(60_000, &|_| {});
+        // One thread and 200k iterations. The traversals share the regret tables, so with several threads the run
+        // depends on how their updates interleave: at 60k iterations 2-12% of runs on a loaded machine ended with AA
+        // calling a shove 0.70-0.80 of the time (some 0.10). One thread at 60k was reproducible but still seed luck
+        // (3 of 16 seeds failed: AA call 0.64, button AA fold 0.14 and 0.45); one thread at 200k passes every one of
+        // 16 seeds with AA calling 0.90-0.98 and the button folding AA at most 0.063.
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| t.run(200_000, &|_| {}));
         let aa = preflop_bucket([make_card(12, 0), make_card(12, 1)]);
         let shove_hist = [AbsAction::AllIn.token()];
         let aa_call = t.avg_strategy(aa, &shove_hist).expect("AA-vs-shove visited");
