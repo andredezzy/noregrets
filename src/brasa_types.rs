@@ -50,6 +50,10 @@ pub struct PreflopTypes {
     /// player's few hands move the belief less than at face value. 1 when the file has none.
     #[serde(default = "untempered")]
     pub tau: f64,
+    /// The jam terms facing a raise split by whose raise it is: three groups a depth band (unraised, facing another
+    /// player's raise, facing the bot's), not two. Brasa's players respect our bots' re-raises.
+    #[serde(default)]
+    pub jam_vs_bot: bool,
     pub types: Vec<PlayerType>,
 }
 
@@ -74,6 +78,10 @@ pub struct PlayerType {
     /// Facing one, then two or more raises: by size bucket, then not invested / invested on the street before,
     /// (raise, continue) thresholds.
     pub facing: [Vec<[(f64, f64); 2]>; 2],
+    /// The same facing the bot's raise (the bot: the seat the model plays against), when the fit split them: facing
+    /// a 2nd raise of 12 bb or more, Brasa's players continue 9-14 points less often against our bots' than others'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_vs_bot: Option<[Vec<[(f64, f64); 2]>; 2]>,
     /// By jam group (depth band x unraised, facing a raise): the chance of jamming any two cards.
     pub jam_any: Vec<f64>,
     /// By jam group: the share of the read's raises that are all in.
@@ -95,17 +103,22 @@ pub struct Spot {
     pub chips_bb: f64,
     /// Put chips in by choice before on the street.
     pub invested: bool,
+    /// The raise faced is the bot's (`bot` in [`Spot::of`]).
+    pub vs_bot: bool,
 }
 
 impl Spot {
-    pub fn of(h: &Hand, p: usize) -> Spot {
+    /// Seat `p`'s spot at `h`; `bot` is the seat the model plays against (none: no seat is the bot).
+    pub fn of(h: &Hand, p: usize, bot: Option<usize>) -> Spot {
         let bb = f64::from(h.big_blind());
+        let raises = usize::from(h.n_raises());
         Spot {
             option: h.to_call() == 0,
-            raises: usize::from(h.n_raises()),
+            raises,
             bet_bb: f64::from(h.current_bet()) / bb,
             chips_bb: f64::from(h.stack(p) + h.hand_commit(p)) / bb,
             invested: h.invested_preflop(p),
+            vs_bot: raises > 0 && bot.is_some() && h.aggressor() == bot,
         }
     }
 
@@ -179,9 +192,16 @@ impl PreflopTypes {
         count
     }
 
-    /// The jam group of a spot: its depth band, then unraised or facing a raise.
+    /// The jam group of a spot: its depth band, then unraised or facing a raise (with `jam_vs_bot`: facing another
+    /// player's raise or the bot's).
     pub fn group(&self, s: &Spot) -> usize {
-        self.depths_bb.iter().filter(|&&d| s.chips_bb >= d).count() * 2 + usize::from(s.raises > 0)
+        let band = self.depths_bb.iter().filter(|&&d| s.chips_bb >= d).count();
+        let facing = match (s.raises > 0, self.jam_vs_bot && s.vs_bot) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
+        band * if self.jam_vs_bot { 3 } else { 2 } + facing
     }
 
     /// Type `t`'s read at spot `s` for a hand of preflop rank `rank`: (fold, call, raise), each floored at 1e-12 as
@@ -195,7 +215,8 @@ impl PreflopTypes {
         } else {
             let call = s.bet_bb.min(s.chips_bb);
             let z = self.sizes_bb.iter().position(|&b| call < b).unwrap_or(self.sizes_bb.len());
-            let (r, c) = ty.facing[(s.raises - 1).min(1)][z][usize::from(s.invested)];
+            let facing = ty.facing_vs_bot.as_ref().filter(|_| s.vs_bot).unwrap_or(&ty.facing);
+            let (r, c) = facing[(s.raises - 1).min(1)][z][usize::from(s.invested)];
             (r, Some(c), call >= BIG_BB)
         };
         let (at, sd, guess) =
@@ -284,9 +305,9 @@ impl PreflopTypes {
 
     /// The preflop decision of the player to act at `h`, by its type's chances of each move; a raise that is not all
     /// in is sized as Brasa's players size theirs (opens, 3-bets and later re-raises).
-    pub fn intent(&self, h: &Hand, rng: &mut SmallRng) -> Intent {
+    pub fn intent(&self, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent {
         let p = h.to_act();
-        let s = Spot::of(h, p);
+        let s = Spot::of(h, p, Some(bot));
         let mv = self.moves(self.seat_type(h, p), &s, preflop_rank(h.hole(p)));
         let total: f64 = mv.iter().sum();
         let mut r = rng.random::<f64>() * total;
@@ -313,7 +334,7 @@ impl PreflopTypes {
 /// is not all in, 3 an all-in raise (to the player's chips at the hand's start or more).
 pub fn move_of(h: &Hand, a: PlayerAction) -> usize {
     let p = h.to_act();
-    let s = Spot::of(h, p);
+    let s = Spot::of(h, p, None);
     match a {
         PlayerAction::Fold if !s.option => 0,
         PlayerAction::Fold | PlayerAction::CheckCall => 1,
@@ -345,9 +366,9 @@ impl SeatBelief {
     }
 
     /// The seat to act at `h` takes the concrete action `a`: every type's weight of every class times its chance of
-    /// that move.
-    pub fn observe(&mut self, pt: &PreflopTypes, h: &Hand, a: PlayerAction) {
-        let s = Spot::of(h, h.to_act());
+    /// that move. `bot` is the seat the model plays against (the hero whose opponents these are).
+    pub fn observe(&mut self, pt: &PreflopTypes, h: &Hand, a: PlayerAction, bot: Option<usize>) {
+        let s = Spot::of(h, h.to_act(), bot);
         let k = move_of(h, a);
         for (t, w) in self.weight.iter_mut().enumerate() {
             for (c, x) in w.iter_mut().enumerate() {
@@ -442,8 +463,13 @@ mod tests {
                 off_order += 1;
                 continue;
             }
-            let s = Spot::of(&h, p);
+            // the seat the model plays against: the spot's hero (our bot), when the fixture names it
+            let bot = g["hero"].as_u64().map(|x| x as usize);
+            let s = Spot::of(&h, p, bot);
             let f = &g["features"];
+            if let Some(vb) = f["vs_bot"].as_bool() {
+                assert_eq!(s.vs_bot, vb, "{line}");
+            }
             assert_eq!(s.option, f["option"].as_bool().unwrap(), "{line}");
             assert_eq!(s.raises, f["raises"].as_u64().unwrap() as usize, "{line}");
             assert!((s.bet_bb - f["cur"].as_f64().unwrap()).abs() < 1e-9, "{line}");
@@ -501,7 +527,7 @@ mod tests {
                     _ => PlayerAction::RaiseTo(a["raise_to"].as_u64().unwrap() as u32),
                 };
                 if p == who {
-                    belief.observe(pt, &h, act);
+                    belief.observe(pt, &h, act, g["hero"].as_u64().map(|x| x as usize));
                 }
                 h.apply(act);
             }
@@ -575,15 +601,16 @@ mod tests {
         let mut h = hand(&[10_000; 6], 0, 50, 100);
         h.apply(PlayerAction::RaiseTo(3_000));
         let p = h.to_act();
-        for t in 0..pt.types.len() {
+        let raiser = h.aggressor().expect("a raise was made");
+        for (t, bot) in (0..pt.types.len()).flat_map(|t| [(t, raiser), (t, p)]) {
             h.set_seat_type(p, Some(t));
-            let want = pt.moves(t, &Spot::of(&h, p), preflop_rank(h.hole(p)));
+            let want = pt.moves(t, &Spot::of(&h, p, Some(bot)), preflop_rank(h.hole(p)));
             let total: f64 = want.iter().sum();
             let mut counts = [0usize; 4];
             let mut rng = SmallRng::seed_from_u64(11 + t as u64);
             let n = 200_000;
             for _ in 0..n {
-                let k = match pt.intent(&h, &mut rng) {
+                let k = match pt.intent(&h, bot, &mut rng) {
                     Intent::Fold => 0,
                     Intent::CheckCall => 1,
                     Intent::RaiseTo(u32::MAX) => 3,
@@ -597,6 +624,30 @@ mod tests {
                 assert!((got - w).abs() < 4.0 * (w * (1.0 - w) / n as f64).sqrt() + 1e-4, "type {t} move {k}: {got} vs {w}");
             }
         }
+    }
+
+    /// With `jam_vs_bot` a depth band has three jam groups (unraised, facing another player's raise, facing the
+    /// bot's), and a type with `facing_vs_bot` reads its thresholds for the bot's raises from it.
+    #[test]
+    fn the_bots_raise_has_its_own_jam_group_and_thresholds() {
+        let facing = |x: f64| serde_json::json!([vec![[[x, x], [x, x]]; 6], vec![[[x, x], [x, x]]; 6]]);
+        let pt: PreflopTypes = serde_json::from_value(serde_json::json!({"sizes_bb": [3, 6, 12, 25, 50],
+            "depths_bb": [25, 60], "jam_ranks": [[0.5, 0.5]], "seat_share": [1.0], "jam_vs_bot": true,
+            "types": [{"name": "t", "weight": 1.0, "noise": 1.0, "noise_25bb": 1.0, "call_any_25bb": 0.0,
+                       "option": 0.0, "unopened": [0.0, 0.0], "facing": facing(-1.0), "facing_vs_bot": facing(1.0),
+                       "jam_any": vec![0.0; 9]}]}))
+        .unwrap();
+        let spot = |raises: usize, chips_bb: f64, vs_bot: bool| Spot {
+            option: false, raises, bet_bb: 3.0, chips_bb, invested: false, vs_bot,
+        };
+        assert_eq!(pt.group(&spot(0, 30.0, false)), 3);
+        assert_eq!(pt.group(&spot(1, 30.0, false)), 4);
+        assert_eq!(pt.group(&spot(1, 30.0, true)), 5);
+        assert_eq!(pt.group(&spot(1, 80.0, true)), 8);
+        // thresholds -1 against others, +1 against the bot: a hand of rank 0.5 (ln -0.69) raises more against the bot
+        let others = pt.read(0, &spot(1, 30.0, false), 0.5);
+        let bots = pt.read(0, &spot(1, 30.0, true), 0.5);
+        assert!(bots[2] > others[2] + 0.3, "{bots:?} vs {others:?}");
     }
 
     /// A never-seen player's prior is the types' weights; a known one's weighs its history by tau.
