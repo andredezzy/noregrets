@@ -1,4 +1,4 @@
-//! The exact best response to a Brasa model in a heads-up spot on the turn or the river.
+//! The exact best response to a Brasa model in a heads-up spot after the flop is dealt.
 //!
 //! In the search's model mode (`SearchParams::model_p` = 1) the opponents play the Brasa model and only the hero
 //! learns: the MCCFR resolve converges toward the hero's best response to the model. It gets there by sampling: every
@@ -41,12 +41,12 @@ pub struct BestResponse {
 /// Values within this many chips of the best are a tie.
 const TIE: f64 = 1e-9;
 
-/// The best response of the player to act at `h` (the turn or the river, exactly two players in the hand) to an
-/// opponent playing model `m`, whose hole is weighted by `range` (indexed like [`all_combos`]). The hero chooses from
+/// The best response of the player to act at `h` (the flop, the turn or the river, exactly two players in the hand) to
+/// an opponent playing model `m`, whose hole is weighted by `range` (indexed like [`all_combos`]). The hero chooses from
 /// `abs`'s menu; `bot`, the seat the model plays against, is the hero's. None when the spot does not qualify or no
 /// opponent hole is left.
 pub fn best_response(h: &Hand, abs: &Abstraction, m: &Model, range: &[f64]) -> Option<BestResponse> {
-    if h.is_terminal() || h.live_count() != 2 || h.board().len() < 4 {
+    if h.is_terminal() || h.live_count() != 2 || h.board().len() < 3 {
         return None;
     }
     let hero = h.to_act();
@@ -754,6 +754,41 @@ mod tests {
                 shares_match_draws(&facing);
             }
         }
+    }
+
+    #[test]
+    fn calling_a_flop_shove_is_worth_its_showdown_over_every_turn_and_river() {
+        // The hero faces the opponent's shove on the flop: calling deals the turn and the river, so its value is the
+        // showdown against the range over every two cards to come, computed here by hand.
+        let mut h = heads_up("Ah Kd", "7c 7d", "Kc 7h 2s 9d 3c");
+        h.apply(PlayerAction::CheckCall);
+        h.apply(PlayerAction::RaiseTo(u32::MAX));
+        assert_eq!((h.to_act(), h.board().len()), (1, 3));
+        let range = vec![1.0; NUM_COMBOS];
+        let br = best_response(&h, &abs(), brasa::model(), &range).expect("a flop spot");
+        let call = br.acts.iter().position(|&a| a == AbsAction::CheckCall).unwrap();
+        let hole = h.hole(1);
+        let flop: Vec<Card> = h.board().to_vec();
+        let (c0, c1) = (f64::from(h.hand_commit(1)), f64::from(h.hand_commit(2)));
+        let matched = c1.min(c0 + f64::from(h.to_call()).min(f64::from(h.stack(1))));
+        let dead = f64::from(h.pot()) - c0 - c1;
+        let (mut total, mut sum) = (0.0, 0.0);
+        for c in all_combos() {
+            if mask(&c) & (mask(&flop) | mask(&hole)) != 0 {
+                continue;
+            }
+            for run in runouts(mask(&flop) | mask(&hole) | mask(&c), 2) {
+                let board = [flop[0], flop[1], flop[2], run[0], run[1]];
+                total += 1.0;
+                sum += match eval_hole_board(&hole, &board).cmp(&eval_hole_board(&c, &board)) {
+                    std::cmp::Ordering::Greater => matched + dead,
+                    std::cmp::Ordering::Equal => dead / 2.0,
+                    std::cmp::Ordering::Less => -matched,
+                };
+            }
+        }
+        let expected = sum / total;
+        assert!((br.values[call] - expected).abs() < 1e-6, "call {} vs {expected}", br.values[call]);
     }
 
     #[test]
