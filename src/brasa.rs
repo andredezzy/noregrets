@@ -137,6 +137,55 @@ pub struct Model {
     /// before it keep their hashes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shoves: Option<[[(f64, f64, f64); 4]; 3]>,
+    /// Preflop, facing a raise (not at the option): the thresholds of `facing_raise` scaled by the player's own line
+    /// before ([`preflop_line`]: fresh, called, opened, 3-bet+), the size faced (under 25 big blinds, or more) and,
+    /// for the continue, the player's chips ([`SHOVE_BANDS_BB`]). Live (R$0.10 to 12-04), facing our preflop jams
+    /// openers continued 41.7% and short callers 53% where W* v1.1 read 57.6% and 15%, and an opener facing a
+    /// 3-bet under 25 bb continued 77% where W* read 98%: one table by raises and size cannot tell those players
+    /// apart. Off it stays out of the model's JSON, so the models before it keep their hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_raise_lines: Option<FacingRaiseLines>,
+}
+
+/// [`Model::facing_raise_lines`]: multipliers of `facing_raise`'s thresholds, `cont[line][size][band]` on the
+/// continue threshold and `raise[line][size]` on the raise threshold; line as [`preflop_line`], size 0 under 25 big
+/// blinds and 1 from 25, band the effective depth of the bet faced (the player's chips, capped at the bet to match)
+/// under 25, 60, 100 big blinds or more: facing under 25 big blinds the band is always the first, so
+/// `cont[line][0][1..]` never apply.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FacingRaiseLines {
+    pub cont: [[[f64; 4]; 2]; 4],
+    pub raise: [[f64; 2]; 4],
+}
+
+/// The player's own preflop line before its decision: 0 fresh (no chips in by choice), 1 called (a limp or a call,
+/// never a raise), 2 opened (raised, never a pot already raised), 3 re-raised (a 3-bet or more).
+pub fn preflop_line(h: &Hand, p: usize) -> usize {
+    if h.reraised_preflop(p) {
+        3
+    } else if h.raised_preflop(p) {
+        2
+    } else if h.invested_preflop(p) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `(raise, cont)` facing a raise scaled by [`Model::facing_raise_lines`] for the player to act at `h`, when set.
+fn by_line(m: &Model, h: &Hand, (raise, cont): (f64, f64)) -> (f64, f64) {
+    let Some(fl) = &m.facing_raise_lines else {
+        return (raise, cont);
+    };
+    let p = h.to_act();
+    let bb = h.big_blind();
+    let line = preflop_line(h, p);
+    let size = usize::from(f64::from(h.current_bet()) >= 25.0 * f64::from(bb));
+    // effective depth of the bet faced: the player's chips at the hand's start, capped at the bet to match
+    let depth = (h.stack(p) + h.hand_commit(p)).min(h.current_bet());
+    let band = SHOVE_BANDS_BB.iter().position(|&b| depth < b * bb).unwrap_or(SHOVE_BANDS_BB.len());
+    (raise * fl.raise[line][size], cont * fl.cont[line][size][band])
 }
 
 fn is_zero(x: &f64) -> bool {
@@ -234,6 +283,7 @@ impl Default for Model {
             preflop_power: 1.0,
             preflop_types: None,
             shoves: None,
+            facing_raise_lines: None,
         }
     }
 }
@@ -554,10 +604,14 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         } else {
             let size = h.current_bet() / bb;
             let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
-            match &m.facing_raise_invested {
-                Some(invested) if invested_preflop(h, p) => invested[(raises - 1).min(1)][z],
-                _ => m.facing_raise[(raises - 1).min(1)][z],
-            }
+            by_line(
+                m,
+                h,
+                match &m.facing_raise_invested {
+                    Some(invested) if invested_preflop(h, p) => invested[(raises - 1).min(1)][z],
+                    _ => m.facing_raise[(raises - 1).min(1)][z],
+                },
+            )
         };
         return if r >= cont {
             Intent::Fold
@@ -676,7 +730,7 @@ pub fn preflop_move_chances(m: &Model, h: &Hand, rank: f64) -> [f64; 4] {
     } else {
         let size = h.current_bet() / bb;
         let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
-        m.facing_raise[(raises - 1).min(1)][z]
+        by_line(m, h, m.facing_raise[(raises - 1).min(1)][z])
     };
     let raise = raise.min(cont);
     // the chance the read lands in [lo, hi) and no ranged shove takes it

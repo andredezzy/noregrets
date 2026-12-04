@@ -557,6 +557,11 @@ enum Cmd {
         /// hand past it is frozen to the blueprint.
         #[arg(long, default_value = "preflop")]
         limit: String,
+        /// Where the traversals against the model deal the opponents' holes: `tracker` (their reach under the
+        /// blueprint, as self-play) or `model` (the model's own range along the history, `pluribus::patch::Holes`; a
+        /// W* model only).
+        #[arg(long, default_value = "tracker")]
+        holes: String,
         #[arg(long)]
         out: String,
     },
@@ -1480,11 +1485,16 @@ fn main() {
             }
         }
 
-        Cmd::PreflopTrain { blueprint, roots, iters, seed, rnr_p, rake_bp, ev_samples, limit, out } => {
+        Cmd::PreflopTrain { blueprint, roots, iters, seed, rnr_p, rake_bp, ev_samples, limit, holes, out } => {
             let limit = match limit.as_str() {
                 "preflop" => pluribus::engine::Street::Preflop,
                 "flop" => pluribus::engine::Street::Flop,
                 other => die(&format!("--limit is preflop or flop, got {other}")),
+            };
+            let holes = match holes.as_str() {
+                "tracker" => pluribus::patch::Holes::Tracker,
+                "model" => pluribus::patch::Holes::Model,
+                other => die(&format!("--holes is tracker or model, got {other}")),
             };
             use std::io::Write;
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -1494,7 +1504,7 @@ fn main() {
             let roots: Vec<pluribus::patch::PreflopRoot> = serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("roots: {e}")));
             let mut w = std::io::BufWriter::new(std::fs::File::create(&out).unwrap_or_else(|e| die(&format!("cannot write {out}: {e}"))));
             for root in &roots {
-                let r = match pluribus::patch::train_root(&bp, &abs, root, iters, seed, rnr_p, rake_bp, limit) {
+                let r = match pluribus::patch::train_root(&bp, &abs, root, iters, seed, rnr_p, rake_bp, limit, holes) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("{e}");
@@ -1509,8 +1519,8 @@ fn main() {
                 });
                 if ev_samples > 0 {
                     let t0 = std::time::Instant::now();
-                    let before = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, limit, &|b, h| bp.get(b, h).map(<[f32]>::to_vec)).unwrap_or_default();
-                    let after = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, limit, &|b, h| trained.get(&pluribus::cfr::make_key(b, h).to_vec()).cloned()).unwrap_or_default();
+                    let before = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, limit, holes, &|b, h| bp.get(b, h).map(<[f32]>::to_vec)).unwrap_or_default();
+                    let after = pluribus::patch::model_ev(&bp, &abs, root, rake_bp, ev_samples, seed, limit, holes, &|b, h| trained.get(&pluribus::cfr::make_key(b, h).to_vec()).cloned()).unwrap_or_default();
                     let as_json = |v: &[(u16, f64, f64)]| v.iter().map(|&(b, m, s)| (b.to_string(), serde_json::json!([m, s]))).collect::<serde_json::Map<_, _>>();
                     line["ev_before"] = serde_json::Value::Object(as_json(&before));
                     line["ev_after"] = serde_json::Value::Object(as_json(&after));

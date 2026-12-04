@@ -970,6 +970,21 @@ impl Trainer {
         clock: &ShareClock,
         sampler: Option<&RootSampler<'_>>,
     ) -> Duration {
+        self.run_subgame_with(root, root_hist, budget, clock, sampler, None)
+    }
+
+    /// [`Self::run_subgame`], the hidden cards of a traversal against the RNR model dealt by `model_sampler` when
+    /// given (rooted training deals the model's opponents from the model's own range: `patch::Holes::Model`), every
+    /// other traversal's by `sampler`.
+    pub fn run_subgame_with(
+        &self,
+        root: &Hand,
+        root_hist: &[u8],
+        budget: Budget,
+        clock: &ShareClock,
+        sampler: Option<&RootSampler<'_>>,
+        model_sampler: Option<&RootSampler<'_>>,
+    ) -> Duration {
         let search = clock.enter(&budget);
         let n = root.num_players();
         let hero = self.spine.as_ref().map_or(root.to_act(), |s| s.hero);
@@ -1001,7 +1016,7 @@ impl Trainer {
                     return;
                 }
                 let mut h = root.clone();
-                match sampler {
+                match model_sampler.filter(|_| model_opp).or(sampler) {
                     Some(f) => f(&mut h, &mut rng),
                     None => h.resample_hidden(None, &mut rng),
                 }
@@ -2430,6 +2445,30 @@ mod tests {
             postflop_after += usize::from(is_postflop(key) && normalize(strat).is_some());
         });
         assert_eq!(postflop_after, n);
+    }
+
+    /// `run_subgame_with` deals a traversal against the model by the model sampler and every other one by the
+    /// plain sampler, at the RNR share: none of p 0, all of p 1, about half of p 0.5.
+    #[test]
+    fn model_traversals_take_the_model_sampler_and_the_rest_the_other() {
+        use std::sync::atomic::AtomicUsize;
+        for (p, lo, hi) in [(0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (0.5, 0.4, 0.6)] {
+            let t = push_fold_trainer().with_rnr(Some(RnrCfg { model: crate::table::Baseline::Caller, p }));
+            let h = Hand::new(&t.cfg.hand, 0, fresh_deck());
+            let (plain, model) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let a = |h: &mut Hand, rng: &mut SmallRng| {
+                plain.fetch_add(1, Ordering::Relaxed);
+                h.resample_hidden(None, rng);
+            };
+            let b = |h: &mut Hand, rng: &mut SmallRng| {
+                model.fetch_add(1, Ordering::Relaxed);
+                h.resample_hidden(None, rng);
+            };
+            t.run_subgame_with(&h, &[], Budget::new(3_600_000, None, 2_000), &SEARCHES, Some(&a), Some(&b));
+            let (plain, model) = (plain.into_inner() as f64, model.into_inner() as f64);
+            let share = model / (plain + model);
+            assert!(plain + model >= 2_000.0 && share >= lo && share <= hi, "p {p}: model {model}, plain {plain}");
+        }
     }
 
     /// Subgame solving uses CFR+ (regret matching+): cumulative regrets are

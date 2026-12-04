@@ -99,6 +99,10 @@ pub struct Hand {
     /// Seats that put chips in preflop by choice (a call of a bet, a limp or a raise), as bits: a typed model reads a
     /// raise faced after investing by thresholds of its own.
     preflop_invested: u16,
+    /// Seats that raised preflop, as bits ([`crate::brasa::Model::facing_raise_lines`] reads an opener facing a 3-bet
+    /// apart from a fresh player), and those of them that re-raised (raised a pot already raised: 3-bet or more).
+    preflop_raised: u16,
+    preflop_reraised: u16,
 }
 
 impl Hand {
@@ -152,6 +156,8 @@ impl Hand {
             rake_bp: 0,
             types: [u8::MAX; MAX_PLAYERS],
             preflop_invested: 0,
+            preflop_raised: 0,
+            preflop_reraised: 0,
         };
         h.stacks[..n].copy_from_slice(stacks);
 
@@ -181,6 +187,7 @@ impl Hand {
         {
             self.preflop_invested |= 1 << p;
         }
+        let (preflop, raises_before) = (self.street == Street::Preflop, self.n_raises);
 
         match a {
             PlayerAction::Fold => {
@@ -220,6 +227,12 @@ impl Hand {
                     }
                     self.current_bet = x;
                     self.n_raises = self.n_raises.saturating_add(1);
+                    if preflop {
+                        self.preflop_raised |= 1 << p;
+                        if raises_before > 0 {
+                            self.preflop_reraised |= 1 << p;
+                        }
+                    }
                     self.aggressor = Some(p);
                     self.called = 0;
                     self.live_at_bet = self.live_count() as u8;
@@ -522,6 +535,16 @@ impl Hand {
     /// Whether seat `p` put chips in preflop by choice: called a bet, limped or raised (posting a blind is not).
     pub fn invested_preflop(&self, p: usize) -> bool {
         self.preflop_invested & (1 << p) != 0
+    }
+
+    /// Whether seat `p` raised preflop (a raise the engine took as one; a raise degraded to a call is not).
+    pub fn raised_preflop(&self, p: usize) -> bool {
+        self.preflop_raised & (1 << p) != 0
+    }
+
+    /// Whether seat `p` re-raised preflop: raised a pot already raised (a 3-bet or more).
+    pub fn reraised_preflop(&self, p: usize) -> bool {
+        self.preflop_reraised & (1 << p) != 0
     }
 
     pub fn num_players(&self) -> usize {

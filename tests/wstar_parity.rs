@@ -2,13 +2,15 @@
 //! [`intent_by`] through `brasa::action`) plays the model's preflop moves at exactly the chances the jam check scored
 //! the model by. The jam check (noregrets-scratch allin-reply/jam-check.sh, `noregrets-server ranges`) weighs each live
 //! all-in's line by [`preflop_move_chances`]; this draws [`intent_by`] at random hands in every cell of
-//! [`Model::shoves`] (unopened, facing one raise, facing two or more; chips under 25, 60, 100 bb and above) and at the
-//! big blind's option, and asks each move's sampled share to sit within 5 standard errors of the computed chance, hand
-//! by hand, and within 0.3 point pooled by cell. It also asks that the model sets none of the parts
+//! [`Model::shoves`] (unopened, facing one raise, facing two or more; chips under 25, 60, 100 bb and above), at the
+//! big blind's option and, for a model with [`Model::facing_raise_lines`] (W* v1.2), in every line x size x chips
+//! cell of it a decision can reach (a fresh player, a limper, an opener and a 3-bettor, each facing a small raise
+//! and a 150 bb jam, so the jam's effective depth spans every band), and asks each move's sampled share to sit within
+//! 5 standard errors of the computed chance, hand by hand, and within 0.3 point pooled by cell. It also asks that the model sets none of the parts
 //! [`preflop_move_chances`] leaves out (m21 types, a guessed read, a read power, raises faced after chips in), so the
 //! check covers every preflop move the file makes. Run on the training machine:
 //! `WSTAR_MODEL=<model file> cargo test --release --test wstar_parity -- --ignored --nocapture`
-use pluribus::brasa::{intent_by, preflop_move_chances, preflop_rank, Intent, Model, SHOVE_BANDS_BB};
+use pluribus::brasa::{intent_by, preflop_line, preflop_move_chances, preflop_rank, Intent, Model, SHOVE_BANDS_BB};
 use pluribus::cards::Card;
 use pluribus::engine::{Hand, HandConfig, PlayerAction};
 use rand::rngs::SmallRng;
@@ -49,13 +51,21 @@ fn intent_by_plays_the_move_chances_the_jam_check_scored() {
     let (f, c) = (PlayerAction::Fold, PlayerAction::CheckCall);
     let raise = PlayerAction::RaiseTo;
     // (situation, the moves before the player to act, the cell's row in `shoves`, or none at the big blind's option)
-    let situations: [(&str, Vec<PlayerAction>, Option<usize>); 5] = [
+    let situations: [(&str, Vec<PlayerAction>, Option<usize>); 12] = [
         ("unopened", vec![], Some(0)),
         ("facing an open", vec![raise(250)], Some(1)),
+        ("facing an open jam", vec![raise(15_000)], Some(1)),
         ("facing a 3-bet", vec![raise(250), raise(800)], Some(2)),
         ("facing a 4-bet", vec![raise(250), raise(800), raise(1_900)], Some(2)),
         ("the big blind's option", vec![c, f, f, f, c], None),
+        ("a limper facing an iso-raise", vec![c, raise(500), f, f, f, f], Some(1)),
+        ("a limper facing a jam", vec![c, raise(15_000), f, f, f, f], Some(1)),
+        ("an opener facing a 3-bet", vec![raise(250), raise(800), f, f, f, f], Some(2)),
+        ("an opener facing a 3-bet jam", vec![raise(250), raise(15_000), f, f, f, f], Some(2)),
+        ("a 3-bettor facing a 4-bet", vec![raise(250), raise(800), f, f, f, f, raise(2_000)], Some(2)),
+        ("a 3-bettor facing a 4-bet jam", vec![raise(250), raise(800), f, f, f, f, raise(15_000)], Some(2)),
     ];
+    let mut lines_covered = [[[false; 4]; 2]; 4];
     let mut rng = SmallRng::seed_from_u64(11);
     let mut deck: [Card; 52] = std::array::from_fn(|i| i as Card);
     let mut failed = Vec::new();
@@ -82,6 +92,11 @@ fn intent_by_plays_the_move_chances_the_jam_check_scored() {
                 let band = SHOVE_BANDS_BB.iter().position(|&b| chips < b * BB).unwrap_or(SHOVE_BANDS_BB.len());
                 if let Some(r) = row {
                     covered[*r][band] = true;
+                }
+                if h.n_raises() > 0 && !h.can_check() {
+                    let depth = chips.min(h.current_bet());
+                    let eff = SHOVE_BANDS_BB.iter().position(|&b| depth < b * BB).unwrap_or(SHOVE_BANDS_BB.len());
+                    lines_covered[preflop_line(&h, seat)][usize::from(h.current_bet() >= 25 * BB)][eff] = true;
                 }
                 let chances = preflop_move_chances(&m, &h, preflop_rank(h.hole(seat)));
                 assert!((chances.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name} {chips_bb} bb: {chances:?}");
@@ -110,5 +125,12 @@ fn intent_by_plays_the_move_chances_the_jam_check_scored() {
         }
     }
     assert!(covered.iter().flatten().all(|&x| x), "a shoves cell left unchecked: {covered:?}");
+    if m.facing_raise_lines.is_some() {
+        // every cell a decision can reach: facing under 25 bb the effective depth is under 25 bb too
+        let reachable = |size: usize, band: usize| size == 1 || band == 0;
+        let missed = (0..4).flat_map(|l| (0..2).flat_map(move |s| (0..4).map(move |b| (l, s, b))));
+        let missed: Vec<_> = missed.filter(|&(l, s, b)| reachable(s, b) && !lines_covered[l][s][b]).collect();
+        assert!(missed.is_empty(), "line cells (line, size, band) left unchecked: {missed:?}");
+    }
     assert!(failed.is_empty(), "the engine strays from the move chances:\n{}", failed.join("\n"));
 }
