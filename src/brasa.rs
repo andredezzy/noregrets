@@ -635,28 +635,41 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
 /// normal chance of the read falling between the move's thresholds, and a short stack's shove whatever it holds is
 /// added to the raise. A raise the player cannot make is a call, as the engine plays it; the raise's size is left
 /// out, as it does not depend on the hand. With it, the hands a player holds given what it did are weighed exactly,
-/// where the simulator would sample them.
+/// where the simulator would sample them ([`preflop_move_chances`] with the sized raise and the all in summed).
 pub fn preflop_likelihood(m: &Model, h: &Hand, rank: f64) -> [f64; 3] {
+    let [fold, call, sized, all_in] = preflop_move_chances(m, h, rank);
+    [fold, call, sized + all_in]
+}
+
+/// [`preflop_likelihood`] with the raise split in two: (fold, call, a sized raise, all in). All in: a short stack's
+/// shove ([`Model::short_shove`]) and a re-raise's all-in share ([`THREE_BET_ALL_IN`], [`FOUR_BET_ALL_IN`]), or, when
+/// the model sets them, [`Model::shoves`] alone; a sized raise that happens to cover the stack counts as sized. A raise
+/// the player cannot make is a call.
+pub fn preflop_move_chances(m: &Model, h: &Hand, rank: f64) -> [f64; 4] {
     let below = |t: f64| normal_below(t - rank, m.preflop_noise);
     let can_raise = h.raise_bounds().is_some();
-    let moves = |fold: f64, call: f64, raise: f64| if can_raise { [fold, call, raise] } else { [fold, call + raise, 0.0] };
+    let moves = |fold: f64, call: f64, sized: f64, all_in: f64| {
+        if can_raise { [fold, call, sized, all_in] } else { [fold, call + sized + all_in, 0.0, 0.0] }
+    };
     if h.can_check() {
         let raise = below(m.bb_raise);
-        return moves(0.0, 1.0 - raise, raise);
+        return moves(0.0, 1.0 - raise, raise, 0.0);
     }
     let p = h.to_act();
     let bb = h.big_blind();
     let raises = usize::from(h.n_raises());
-    let shove = match h.aggressor().filter(|_| raises > 0) {
-        Some(a) => {
-            let chips = |s: usize| h.stack(s) + h.hand_commit(s);
-            if chips(p).min(chips(a)) < SHORT_STACK_BB * bb {
-                m.short_shove
-            } else {
-                0.0
-            }
+    let chips = |s: usize| h.stack(s) + h.hand_commit(s);
+    // (any, share, range): a shove of any hand, and of a read under `range` with the chance `share`
+    let (any, share, range) = match &m.shoves {
+        Some(cells) => {
+            let band = SHOVE_BANDS_BB.iter().position(|&b| chips(p) < b * bb).unwrap_or(SHOVE_BANDS_BB.len());
+            let (range, share, any) = cells[raises.min(2)][band];
+            (any, share, range)
         }
-        None => 0.0,
+        None => {
+            let short = h.aggressor().filter(|_| raises > 0).is_some_and(|a| chips(p).min(chips(a)) < SHORT_STACK_BB * bb);
+            (if short { m.short_shove } else { 0.0 }, 0.0, 0.0)
+        }
     };
     let (raise, cont) = if raises == 0 {
         m.unopened
@@ -665,9 +678,24 @@ pub fn preflop_likelihood(m: &Model, h: &Hand, rank: f64) -> [f64; 3] {
         let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
         m.facing_raise[(raises - 1).min(1)][z]
     };
-    let (raises_below, continues_below) = (below(raise.min(cont)), below(cont));
-    let rest = 1.0 - shove;
-    moves(rest * (1.0 - continues_below), rest * (continues_below - raises_below), shove + rest * raises_below)
+    let raise = raise.min(cont);
+    // the chance the read lands in [lo, hi) and no ranged shove takes it
+    let kept = |lo: f64, hi: f64| (below(hi) - below(lo)) - share * (below(hi.min(range)) - below(lo.min(range)));
+    let rest = 1.0 - any;
+    let raised = rest * kept(f64::NEG_INFINITY, raise);
+    let all_in_share = if m.shoves.is_some() || raises == 0 {
+        0.0
+    } else if raises == 1 {
+        THREE_BET_ALL_IN
+    } else {
+        FOUR_BET_ALL_IN
+    };
+    moves(
+        rest * kept(cont, f64::INFINITY),
+        rest * kept(raise, cont),
+        raised * (1.0 - all_in_share),
+        any + rest * share * below(range) + raised * all_in_share,
+    )
 }
 
 /// The chance a normal of mean 0 and deviation `sd` falls below `x` (a step at 0 when `sd` is 0).
@@ -784,6 +812,61 @@ mod tests {
         assert!((normal_below(0.0, 1.0) - 0.5).abs() < 1e-7);
         assert!((normal_below(1.959_964, 1.0) - 0.975).abs() < 1e-6);
         assert!((normal_below(-1.0, 0.5) - 0.022_750_13).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_preflop_move_chances_split_the_raise_into_sized_and_all_in_as_intent_by_plays_them() {
+        let cfg = HandConfig { num_players: 6, stack: 10_000, sb: 50, bb: 100 };
+        let (f, c) = (PlayerAction::Fold, PlayerAction::CheckCall);
+        let mut cells = [[(0.0, 0.0, 0.0); 4]; 3];
+        cells[0] = [(0.3, 0.2, 0.05); 4];
+        cells[1] = [(0.5, 0.1, 0.03), (0.2, 0.05, 0.01), (0.1, 0.03, 0.0), (0.05, 0.04, 0.0)];
+        cells[2] = [(0.2, 0.3, 0.02); 4];
+        let shoving = Model { shoves: Some(cells), ..Model::default() };
+        let mut rng = SmallRng::seed_from_u64(7);
+        for m in [&Model::default(), &shoving] {
+            for k in [0usize, 9, 23, 40] {
+                // the deck turned by k: each spot's player holds other cards
+                let deck: [Card; 52] = std::array::from_fn(|i| ((i + k) % 52) as Card);
+                let at = |stacks: &[u32], moves: &[PlayerAction]| {
+                    let mut h = Hand::new_with_stacks(&cfg, 0, deck, stacks);
+                    for &a in moves {
+                        h.apply(a);
+                    }
+                    h
+                };
+                let deep = [10_000; 6];
+                let short = [10_000, 10_000, 10_000, 1_500, 10_000, 10_000];
+                let spots = [
+                    ("unopened", at(&deep, &[])),
+                    ("unopened short", at(&short, &[f, f])),
+                    ("facing an open", at(&deep, &[PlayerAction::RaiseTo(300)])),
+                    ("facing a 3-bet", at(&deep, &[PlayerAction::RaiseTo(300), PlayerAction::RaiseTo(1_000)])),
+                    ("a short stack facing an open", at(&short, &[PlayerAction::RaiseTo(400)])),
+                    ("the big blind unraised", at(&deep, &[c, f, f, f, c])),
+                ];
+                for (name, h) in &spots {
+                    let p = h.to_act();
+                    let want = preflop_move_chances(m, h, preflop_rank(h.hole(p)));
+                    assert!((want.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name}: {want:?}");
+                    let draws = 40_000;
+                    let mut seen = [0usize; 4];
+                    for _ in 0..draws {
+                        seen[match intent_by(m, h, 9, &mut rng) {
+                            Intent::Fold => 0,
+                            Intent::CheckCall => 1,
+                            Intent::RaiseTo(_) if h.raise_bounds().is_none() => 1,
+                            Intent::RaiseTo(u32::MAX) => 3,
+                            Intent::RaiseTo(_) => 2,
+                        }] += 1;
+                    }
+                    for j in 0..4 {
+                        let got = seen[j] as f64 / f64::from(draws);
+                        assert!((got - want[j]).abs() < 0.01, "{name} deck +{k} move {j}: sampled {got:.4}, computed {:.4}", want[j]);
+                    }
+                }
+            }
+        }
     }
 
     /// A bot seat no one at these tables holds: every bet faced is another player's.
