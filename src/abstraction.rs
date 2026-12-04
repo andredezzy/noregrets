@@ -662,26 +662,37 @@ impl Abstraction {
             return *b;
         }
         // Miss: fold suit-isomorphic variants onto one canonical entry.
-        let ckey = canonical_cards_key(hole, board);
+        let (ckey, rep_hole, rep_cards) = canonical_pair(hole, board);
         if let Some(b) = self.canon.get(&ckey) {
             let b = *b;
             self.remember(&self.cache, key, b);
             return b;
         }
+        // Monte Carlo runs on the class's representative, seeded from the
+        // canonical key, not the caller's rng: every relabeling of a pair
+        // gets the same estimate (and therefore the same bucket, even after
+        // an eviction, and the one `build_bucket_table` stores), and a cache
+        // miss never consumes caller draws — bucketing is deterministic
+        // regardless of thread timing, cache state or which relabeling a
+        // thread asks first.
+        let _ = rng;
+        let b = self.estimate_bucket(rep_hole, &rep_cards[..board.len()], ckey);
+        self.remember(&self.cache, key, b);
+        self.remember(&self.canon, ckey, b);
+        b
+    }
+
+    /// The flop or turn bucket Monte Carlo estimates for `hole` on `board`, its draws seeded from
+    /// `ckey`, the pair's canonical key. `bucket` asks it of the class's representative alone.
+    fn estimate_bucket(&self, hole: [Card; 2], board: &[Card], ckey: u64) -> u16 {
         let nb = self.cfg.postflop_buckets;
         let street_cents = match board.len() {
             3 => self.centroids.as_ref().map(|c| &c.flop),
             4 => self.centroids.as_ref().map(|c| &c.turn),
             _ => None,
         };
-        // Monte Carlo draws are seeded from the canonical key, not the
-        // caller's rng: the same (hole, board) always gets the same
-        // estimate (and therefore the same bucket, even after an eviction),
-        // and a cache miss never consumes caller draws — bucketing is
-        // deterministic regardless of thread timing or cache state.
-        let _ = rng;
         let mut krng = SmallRng::seed_from_u64(ckey ^ 0xD1CE_5EED_0BAD_F00D);
-        let b = match street_cents {
+        match street_cents {
             Some(cents) if cents.first().map(|v| v.len()) == Some(COMBINED_DIM) => {
                 let f = combined_features(
                     hole,
@@ -713,10 +724,7 @@ impl Abstraction {
                 let eq = equity_vs_random(hole, board, self.cfg.equity_rollouts, &mut krng);
                 ((eq * nb as f64) as u16).min(nb - 1)
             }
-        };
-        self.remember(&self.cache, key, b);
-        self.remember(&self.canon, ckey, b);
-        b
+        }
     }
 
     /// Keeps `b` as `key`'s bucket in `memo`: up to `cfg.cache_cap` entries, or, under a memo
@@ -861,23 +869,33 @@ const SUIT_PERMS: [[u8; 4]; 24] = [
 /// so isomorphic pairs may share one cached bucket. Only computed on cache
 /// misses — the Monte Carlo work it saves costs ~5 orders of magnitude more.
 pub(crate) fn canonical_cards_key(hole: [Card; 2], board: &[Card]) -> u64 {
-    let mut best = u64::MAX;
+    canonical_pair(hole, board).0
+}
+
+/// The canonical key of a (hole, board) pair and its class's representative: the relabeling whose
+/// own packing is that key, hole low card first and board sorted, as `build_bucket_table` meets it.
+/// Monte Carlo on a pair is invariant under relabeling only in distribution, not draw for draw: the
+/// same seed deals other cards against another labeling. A bucket estimated on the representative
+/// is the class's whichever relabeling asks first.
+fn canonical_pair(hole: [Card; 2], board: &[Card]) -> (u64, [Card; 2], [Card; 5]) {
+    let mut best = (u64::MAX, [0u8; 2], [0u8; 5]);
     for perm in &SUIT_PERMS {
         let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
-        let h = [map(hole[0]), map(hole[1])];
+        let h = [map(hole[0]).min(map(hole[1])), map(hole[0]).max(map(hole[1]))];
         let mut b = [0u8; 5];
         for (dst, &src) in b.iter_mut().zip(board) {
             *dst = map(src);
         }
-        let b = &mut b[..board.len()];
-        b.sort_unstable();
+        b[..board.len()].sort_unstable();
         let mut key = board.len() as u64;
-        key = (key << 6) | h[0].min(h[1]) as u64;
-        key = (key << 6) | h[0].max(h[1]) as u64;
-        for &c in b.iter() {
+        key = (key << 6) | h[0] as u64;
+        key = (key << 6) | h[1] as u64;
+        for &c in &b[..board.len()] {
             key = (key << 6) | c as u64;
         }
-        best = best.min(key);
+        if key < best.0 {
+            best = (key, h, b);
+        }
     }
     best
 }
@@ -1379,6 +1397,72 @@ mod tests {
 
     fn abs() -> Abstraction {
         Abstraction::new(AbsConfig::default())
+    }
+
+    /// A flop or turn bucket is the class's: every suit relabeling of a pair, each asked first of
+    /// its own abstraction, gets the bucket the class's representative gets (`build_bucket_table`).
+    /// The live server fills its canonical memo lazily from whichever relabeling a thread asks
+    /// first; Monte Carlo on the raw relabeling made that bucket depend on the race, so it changed
+    /// with every restart and could differ from the table the blueprint was trained on.
+    #[test]
+    fn a_bucket_miss_gives_every_suit_relabeling_its_representative_s_bucket() {
+        let mut rng = SmallRng::seed_from_u64(20261204);
+        let mut differ = 0;
+        for street_len in [3usize, 4] {
+            for _ in 0..30 {
+                let mut deck = fresh_deck();
+                deck.shuffle(&mut rng);
+                let hole = [deck[0], deck[1]];
+                let board = &deck[2..2 + street_len];
+                let first = abs().bucket(hole, board, &mut rng);
+                for perm in &SUIT_PERMS {
+                    let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
+                    let relabeled: Vec<Card> = board.iter().map(|&c| map(c)).collect();
+                    let b = abs().bucket([map(hole[0]), map(hole[1])], &relabeled, &mut rng);
+                    differ += usize::from(b != first);
+                }
+            }
+        }
+        assert_eq!(differ, 0, "relabelings bucketed apart from their class");
+    }
+
+    /// Against a bucket table (`BUCKET_TABLE`, as training loads it): how often a server that
+    /// estimated a class from a relabeling a thread asked first, as before the representative, put
+    /// it in another bucket than the table the blueprint was trained on, and that `bucket` now
+    /// agrees with the table on every sampled class asked by a random relabeling.
+    /// `BUCKET_TABLE=.../bucket-table-12.bin cargo test --release --lib table_agrees -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_bucket_miss_agrees_with_the_bucket_table_training_loaded() {
+        use rand::Rng;
+        let path = std::env::var("BUCKET_TABLE").expect("BUCKET_TABLE names a bucket table");
+        let table = BucketTable::load(&path).expect("the bucket table loads");
+        let abs = Abstraction::with_centroids(table.cfg.clone(), table.centroids.clone());
+        let mut rng = SmallRng::seed_from_u64(20261204);
+        let picks: Vec<(u64, u16)> =
+            (0..4000).map(|_| table.entries[rng.random_range(0..table.entries.len())]).collect();
+        let (mut by_relabeling, mut by_bucket, mut by_representative) = (0, 0, 0);
+        for &(ckey, want) in &picks {
+            let len = if ckey >> 36 == 4 { 4 } else { 3 };
+            let cards: Vec<Card> = (0..2 + len).rev().map(|i| ((ckey >> (6 * i)) & 63) as Card).collect();
+            let (hole, board) = ([cards[0], cards[1]], &cards[2..]);
+            let perm = &SUIT_PERMS[rng.random_range(1..24)];
+            let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
+            let relabeled: Vec<Card> = board.iter().map(|&c| map(c)).collect();
+            let other = [map(hole[0]), map(hole[1])];
+            assert_eq!(canonical_cards_key(other, &relabeled), ckey);
+            by_representative += usize::from(abs.estimate_bucket(hole, board, ckey) != want);
+            by_relabeling += usize::from(abs.estimate_bucket(other, &relabeled, ckey) != want);
+            let fresh = Abstraction::with_centroids(table.cfg.clone(), table.centroids.clone());
+            by_bucket += usize::from(fresh.bucket(other, &relabeled, &mut rng) != want);
+        }
+        println!(
+            "of {} table classes asked by a random relabeling: {by_relabeling} estimated on the relabeling \
+             (the old miss) left the table's bucket, {by_bucket} by `bucket`, {by_representative} on the representative",
+            picks.len()
+        );
+        assert_eq!(by_representative, 0, "the table was not built by this estimate");
+        assert_eq!(by_bucket, 0, "a miss left the table's bucket");
     }
 
     fn h6() -> Hand {
