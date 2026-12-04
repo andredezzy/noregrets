@@ -45,7 +45,16 @@ pub struct PreflopTypes {
     pub seat_share_depths_bb: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_share_by_depth: Vec<Vec<f64>>,
+    /// The temper of a known player's evidence across hands, fit on held-out hands: its type prior is each type's
+    /// `weight` times exp(tau x the log chance the type gave the player's actions in its earlier hands). Below 1, a
+    /// player's few hands move the belief less than at face value. 1 when the file has none.
+    #[serde(default = "untempered")]
+    pub tau: f64,
     pub types: Vec<PlayerType>,
+}
+
+fn untempered() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,6 +232,20 @@ impl PreflopTypes {
         } else {
             [(1.0 - j) * p[0], j + (1.0 - j) * (p[1] + p[2]), 0.0, 0.0]
         }
+    }
+
+    /// The type prior of a known player: `history` holds, per type, the summed log chance of the player's actions in
+    /// its earlier hands, tempered by `tau`. Empty for a player never seen, whose prior is the types' `weight`s at the
+    /// file's stake (not the seat shares: those are for a seat whose player is unknown). Sums to 1.
+    pub fn player_prior(&self, history: &[f64]) -> Vec<f64> {
+        assert!(history.is_empty() || history.len() == self.types.len(), "one log chance per type");
+        let logs: Vec<f64> = (self.types.iter().enumerate())
+            .map(|(k, t)| t.weight.ln() + self.tau * history.get(k).copied().unwrap_or(0.0))
+            .collect();
+        let top = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = logs.iter().map(|x| (x - top).exp()).collect();
+        let total: f64 = w.iter().sum();
+        w.into_iter().map(|x| x / total).collect()
     }
 
     /// The type shares a seat with `chips_bb` at the hand's start is drawn by.
@@ -461,7 +484,10 @@ mod tests {
             let get = |k: &str| g[k].as_u64().unwrap() as u32;
             let (bb, who) = (get("big_blind"), get("player") as usize);
             let mut h = hand(&stacks, get("button") as usize, get("small_blind"), bb);
-            let mut belief = SeatBelief::new(pt, f64::from(stacks[who]) / f64::from(bb), None);
+            // "depth": the seat-hand shares at the seat's chips (the world's draw); "weight": a never-seen player
+            let never_seen = pt.player_prior(&[]);
+            let prior = (g["prior"].as_str() == Some("weight")).then_some(never_seen.as_slice());
+            let mut belief = SeatBelief::new(pt, f64::from(stacks[who]) / f64::from(bb), prior);
             let mut in_order = true;
             for a in g["actions"].as_array().unwrap() {
                 let p = a["player"].as_u64().unwrap() as usize;
@@ -571,6 +597,26 @@ mod tests {
                 assert!((got - w).abs() < 4.0 * (w * (1.0 - w) / n as f64).sqrt() + 1e-4, "type {t} move {k}: {got} vs {w}");
             }
         }
+    }
+
+    /// A never-seen player's prior is the types' weights; a known one's weighs its history by tau.
+    #[test]
+    fn a_player_prior_starts_at_the_weights_and_tempers_the_history() {
+        let ty = |w: f64| {
+            serde_json::json!({"name": "t", "weight": w, "noise": 1.0, "noise_25bb": 1.0, "call_any_25bb": 0.0,
+                               "option": 0.0, "unopened": [0.0, 0.0], "facing": [[], []], "jam_any": []})
+        };
+        let mut pt: PreflopTypes = serde_json::from_value(serde_json::json!({"sizes_bb": [], "depths_bb": [],
+            "jam_ranks": [], "seat_share": [0.5, 0.5], "types": [ty(0.2), ty(0.8)]}))
+        .unwrap();
+        assert_eq!(pt.tau, 1.0, "a file without tau is untempered");
+        let close = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12);
+        assert!(close(&pt.player_prior(&[]), &[0.2, 0.8]));
+        // the first type gave the history 4 times the second's chance: at face value 0.8 / 0.8 = 1:1, at tau 0.5
+        // 0.4 : 0.8
+        assert!(close(&pt.player_prior(&[4f64.ln(), 0.0]), &[0.5, 0.5]));
+        pt.tau = 0.5;
+        assert!(close(&pt.player_prior(&[4f64.ln(), 0.0]), &[1.0 / 3.0, 2.0 / 3.0]));
     }
 
     #[test]
