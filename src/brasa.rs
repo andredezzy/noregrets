@@ -1048,7 +1048,7 @@ pub fn postflop_read(m: &Model, h: &Hand, bot: usize) -> PostflopRead {
         guess: m.facing_guess[size],
         guess_calls: size >= m.guess_calls_from,
         vs_pairs: size >= m.range_from,
-        raise_to: h.current_bet() * 3,
+        raise_to: h.current_bet().saturating_mul(3),
     }
 }
 
