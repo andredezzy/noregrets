@@ -96,7 +96,7 @@ pub fn play(policy: &Policy, opts: &PlayOpts) {
                         ),
                     _ => policy.act_blueprint(&table.shadow, &table.hist, &mut rng),
                 };
-                let concrete = policy.abs.concrete(&table.real, a);
+                let concrete = Table::concrete_or_call(&table.real, a, &policy.abs);
                 describe_action(p, a, concrete, &table);
                 tracker.observe(
                     p,
