@@ -104,6 +104,49 @@ pub struct Model {
     /// hashes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub size_before_calls: bool,
+    /// Preflop, facing raises after putting chips in by choice on the street (a limp, a call or a raise; a blind
+    /// posted is not one): (re-raise, continue) by the raises faced and their size, as `facing_raise`. None faces
+    /// them as `facing_raise`. Live (305,529 R$0.10 decisions to 2026-12-02 19:30Z) a limper facing an iso-raise
+    /// under 3 bb continued far more than a player facing it fresh, and a 3-bettor facing a jam continued about
+    /// twice as often: on the next day's hands the split read actions 456 nats better [310, 653] than one table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_raise_invested: Option<[[(f64, f64); 6]; 2]>,
+    /// The share of preflop decisions read at random: the hole's rank is replaced by a uniform draw, without noise.
+    /// Live, players continuing our preflop jams held more of the top 2% of holes AND more of the bottom 65% than any
+    /// single read noise gives (2026-12-03): most read their hole closely, some play any two. 0 keeps the models
+    /// before it as they were, the random draws included.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub preflop_guess: f64,
+    /// A preflop read is the hole's rank raised to this power before its noise (a random read's uniform draw too):
+    /// below 1 the strongest holes' reads spread apart and the middling ones' crowd together, so a player folds a
+    /// middling hand to a jam now and then but aces almost never. 1 keeps the models before it as they were.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub preflop_power: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
+}
+
+/// Preflop, whether `p` put chips in by choice on the street: a limp, a call or a raise. The blinds' posts are not
+/// one: the big blind has put more than its blind in, anyone else at least a big blind.
+pub fn invested_preflop(h: &Hand, p: usize) -> bool {
+    let n = h.num_players();
+    let bb_seat = if n == 2 { (h.button() + 1) % n } else { (h.button() + 2) % n };
+    let commit = h.street_commit(p);
+    if p == bb_seat {
+        commit > h.big_blind()
+    } else {
+        commit >= h.big_blind()
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -167,6 +210,9 @@ impl Default for Model {
             guess_calls_from: 4,
             short_shove: short_shove_default(),
             size_before_calls: false,
+            facing_raise_invested: None,
+            preflop_guess: 0.0,
+            preflop_power: 1.0,
         }
     }
 }
@@ -453,7 +499,11 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let p = h.to_act();
     let bb = h.big_blind();
     if h.street() == Street::Preflop {
-        let r = read(preflop_rank(h.hole(p)), m.preflop_noise, rng);
+        let r = if m.preflop_guess > 0.0 && rng.random::<f64>() < m.preflop_guess {
+            rng.random::<f64>().powf(m.preflop_power)
+        } else {
+            read(preflop_rank(h.hole(p)).powf(m.preflop_power), m.preflop_noise, rng)
+        };
         if h.can_check() {
             return if r < m.bb_raise {
                 Intent::RaiseTo(OPEN_BB[rng.random_range(0..OPEN_BB.len())] * bb + h.current_bet())
@@ -473,7 +523,10 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         } else {
             let size = h.current_bet() / bb;
             let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
-            m.facing_raise[(raises - 1).min(1)][z]
+            match &m.facing_raise_invested {
+                Some(invested) if invested_preflop(h, p) => invested[(raises - 1).min(1)][z],
+                _ => m.facing_raise[(raises - 1).min(1)][z],
+            }
         };
         return if r >= cont {
             Intent::Fold
@@ -724,6 +777,68 @@ mod tests {
         let deep = shoves_over_an_open(10_000);
         assert!((short - Model::default().short_shove).abs() < 0.015, "20 bb with 7-2 shoves {short}");
         assert!(deep < 0.005, "100 bb with 7-2 shoves {deep}");
+    }
+
+    /// A six-max hand, the button at seat 3 (small blind 4, big blind 5, seat 0 first to act), after `acts`.
+    fn preflop_after(acts: &[PlayerAction]) -> Hand {
+        let cfg = HandConfig { num_players: 6, stack: 10_000, ..HandConfig::default() };
+        let mut h = Hand::new(&cfg, 3, std::array::from_fn(|i| i as u8));
+        for &a in acts {
+            h.apply(a);
+        }
+        h
+    }
+
+    #[test]
+    fn a_limper_facing_a_raise_reads_it_by_the_invested_thresholds_when_the_model_has_them() {
+        use PlayerAction::{CheckCall, Fold, RaiseTo};
+        let folds = Model { preflop_noise: 1e-9, facing_raise: [[(-1.0, 0.0); 6]; 2], ..Model::default() };
+        let calls = Model { facing_raise_invested: Some([[(-1.0, 2.0); 6]; 2]), ..folds.clone() };
+        // seat 0 limps, the button raises to 3 bb, the blinds fold: seat 0 faces the raise with a limp in
+        let limper = preflop_after(&[CheckCall, Fold, Fold, RaiseTo(300), Fold, Fold]);
+        // seat 1 raises to 3 bb, everyone folds to the big blind, which has only its blind in
+        let fresh = preflop_after(&[Fold, RaiseTo(300), Fold, Fold, Fold]);
+        assert_eq!((limper.to_act(), fresh.to_act()), (0, 5));
+        assert!(invested_preflop(&limper, 0) && !invested_preflop(&fresh, 5));
+        let mut rng = SmallRng::seed_from_u64(5);
+        assert_eq!(intent_by(&calls, &limper, NO_BOT, &mut rng), Intent::CheckCall);
+        assert_eq!(intent_by(&folds, &limper, NO_BOT, &mut rng), Intent::Fold);
+        assert_eq!(intent_by(&calls, &fresh, NO_BOT, &mut rng), Intent::Fold);
+        // the small blind that completed has put chips in by choice; one that only posted has not
+        let completed = preflop_after(&[Fold, Fold, Fold, Fold, CheckCall, RaiseTo(400)]);
+        assert!(invested_preflop(&completed, 4));
+        let posted = preflop_after(&[Fold, Fold, Fold, RaiseTo(300)]);
+        assert!(!invested_preflop(&posted, 4) && posted.to_act() == 4);
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("facing_raise_invested").is_none());
+    }
+
+    #[test]
+    fn a_share_of_preflop_players_read_their_hole_at_random_and_a_power_keeps_aces_in_when_the_model_says_so() {
+        // seat 0, first to act, holds aces: a close read never folds them unopened; at random they fold as any hand
+        let cfg = HandConfig { num_players: 6, stack: 10_000, ..HandConfig::default() };
+        let cards = parse_cards("As Ah").expect("cards parse");
+        let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+        deck.insert(0, cards[0]);
+        deck.insert(1, cards[1]);
+        let h = Hand::new(&cfg, 3, deck.try_into().expect("52 cards"));
+        assert_eq!(h.to_act(), 0);
+        let close = Model { preflop_noise: 0.01, unopened: (0.1, 0.3), ..Model::default() };
+        let random = Model { preflop_guess: 0.5, ..close.clone() };
+        let folds = |m: &Model| {
+            let mut rng = SmallRng::seed_from_u64(11);
+            (0..20_000).filter(|_| intent_by(m, &h, NO_BOT, &mut rng) == Intent::Fold).count() as f64 / 20_000.0
+        };
+        assert_eq!(folds(&close), 0.0);
+        let f = folds(&random);
+        assert!((f - 0.5 * 0.7).abs() < 0.015, "aces fold {f}, a random read folds 70% of the time");
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("preflop_guess").is_none());
+        // a power below 1 spreads the strongest reads apart: with the threshold where the same share of holes
+        // continues (0.3^0.5 for 30%), aces cross it far less often under the same noise
+        let flat = Model { preflop_noise: 0.3, ..close.clone() };
+        let spread = Model { preflop_power: 0.5, unopened: (0.1f64.sqrt(), 0.3f64.sqrt()), ..flat.clone() };
+        let (f1, f2) = (folds(&flat), folds(&spread));
+        assert!(f2 < f1 / 2.0, "aces fold {f1} flat, {f2} spread");
+        assert!(serde_json::to_value(Model::default()).expect("serializes").get("preflop_power").is_none());
     }
 
     #[test]
