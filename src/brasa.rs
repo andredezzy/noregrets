@@ -443,7 +443,7 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let bb = h.big_blind();
     if h.street() == Street::Preflop {
         if let Some(types) = &m.preflop_types {
-            return types.intent(h, rng);
+            return types.intent(h, bot, rng);
         }
         let r = read(preflop_rank(h.hole(p)), m.preflop_noise, rng);
         if h.can_check() {
