@@ -2242,7 +2242,11 @@ mod tests {
     fn multiway_focus_keeps_the_fixed_point() {
         let mut t = push_fold_trainer();
         t.cfg.multiway_focus = 0.6;
-        t.run(120_000, &|_| {}); // importance weights add variance: extra margin
+        // importance weights add variance: extra margin. One thread: the traversals share the regret tables, so with
+        // several the run depends on how their updates interleave (on a loaded machine 1 of 3 runs failed; over 12
+        // seeds 1 failed, 72o calling 0.48). On one thread the run is reproducible and 12 of 12 seeds pass (72o calls
+        // at most 0.17, AA calls 0.999+). More iterations don't settle 72o: at 300k one seed of 12 calls 0.26.
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| t.run(120_000, &|_| {}));
         let aa = preflop_bucket([make_card(12, 0), make_card(12, 1)]);
         let shove_hist = [AbsAction::AllIn.token()];
         let aa_call = t.avg_strategy(aa, &shove_hist).expect("AA-vs-shove visited");
