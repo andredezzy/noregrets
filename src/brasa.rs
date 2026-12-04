@@ -92,6 +92,16 @@ pub struct Model {
     /// hashes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub size_before_calls: bool,
+    /// Preflop shoves by situation (unopened, facing one raise, facing two or more) and by the player's own chips
+    /// ([`SHOVE_BANDS_BB`]: under 25, 60 and 100 big blinds, and above): (range, share, any), a read under `range`
+    /// shoving with the chance `share` and any hand with the chance `any`. Set, it owns every preflop all in: no
+    /// [`Model::short_shove`], and re-raises are sized, never all in. Live (11-30 to 12-03) players shove unopened
+    /// at every depth (8.8% of decisions under 25 bb, 1.4% at 25-60 bb), 30-43% of 1,095 shown jams from the
+    /// weakest 65% of hands, where the opens of 2-7 bb never shoved; and they shove over one raise at 60 bb or more
+    /// 0.2-0.4% of the time against the re-raises' 1.0-1.25%. Off it stays out of the model's JSON, so the models
+    /// before it keep their hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shoves: Option<[[(f64, f64, f64); 4]; 3]>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -101,6 +111,10 @@ fn is_false(b: &bool) -> bool {
 /// Below this effective stack (the player's chips against the raiser's, in big blinds) a Brasa player facing a raise
 /// may shove any two cards ([`Model::short_shove`]).
 pub const SHORT_STACK_BB: u32 = 25;
+
+/// The depth bands of [`Model::shoves`]: the player's chips (its stack and what it put in the hand) under 25, 60 and
+/// 100 big blinds, and above.
+pub const SHOVE_BANDS_BB: [u32; 3] = [25, 60, 100];
 
 fn short_shove_default() -> f64 {
     0.03
@@ -153,6 +167,7 @@ impl Default for Model {
             guess_calls_from: 4,
             short_shove: short_shove_default(),
             size_before_calls: false,
+            shoves: None,
         }
     }
 }
@@ -938,12 +953,19 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
             };
         }
         let raises = usize::from(h.n_raises());
-        if let Some(a) = h.aggressor().filter(|_| raises > 0) {
-            let chips = |s: usize| h.stack(s) + h.hand_commit(s);
+        let chips = |s: usize| h.stack(s) + h.hand_commit(s);
+        if let Some(shoves) = &m.shoves {
+            let band = SHOVE_BANDS_BB.iter().position(|&b| chips(p) < b * bb).unwrap_or(SHOVE_BANDS_BB.len());
+            let (range, share, any) = shoves[raises.min(2)][band];
+            if rng.random::<f64>() < any || (r < range && rng.random::<f64>() < share) {
+                return Intent::RaiseTo(u32::MAX);
+            }
+        } else if let Some(a) = h.aggressor().filter(|_| raises > 0) {
             if chips(p).min(chips(a)) < SHORT_STACK_BB * bb && rng.random::<f64>() < m.short_shove {
                 return Intent::RaiseTo(u32::MAX);
             }
         }
+        let sized = m.shoves.is_some();
         let (raise, cont) = if raises == 0 {
             m.unopened
         } else {
@@ -958,9 +980,9 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         } else if raises == 0 {
             Intent::RaiseTo(OPEN_BB[rng.random_range(0..OPEN_BB.len())] * bb)
         } else if raises == 1 {
-            reraise(h, THREE_BET_ALL_IN, &THREE_BET_X, rng)
+            reraise(h, if sized { 0.0 } else { THREE_BET_ALL_IN }, &THREE_BET_X, rng)
         } else {
-            reraise(h, FOUR_BET_ALL_IN, &FOUR_BET_X, rng)
+            reraise(h, if sized { 0.0 } else { FOUR_BET_ALL_IN }, &FOUR_BET_X, rng)
         };
     }
     match postflop_read(m, h, bot) {
@@ -1408,6 +1430,11 @@ mod tests {
 
     /// How often the button with 7-2 offsuit and `stack` chips shoves over a 3 bb open, 4,000 draws.
     fn shoves_over_an_open(stack: u32) -> f64 {
+        shoves_over_an_open_by(&Model::default(), stack)
+    }
+
+    /// [`shoves_over_an_open`] by the rates of `m`.
+    fn shoves_over_an_open_by(m: &Model, stack: u32) -> f64 {
         let cards = parse_cards("7c 2d").expect("cards parse");
         let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
         // seat 3 (the button of a 6-max hand with the button at seat 3) holds the cards
@@ -1424,8 +1451,44 @@ mod tests {
             h.apply(PlayerAction::Fold);
         }
         let mut rng = SmallRng::seed_from_u64(3);
-        let m = Model::default();
-        (0..4000).filter(|_| intent_by(&m, &h, NO_BOT, &mut rng) == Intent::RaiseTo(u32::MAX)).count() as f64 / 4000.0
+        (0..4000).filter(|_| intent_by(m, &h, NO_BOT, &mut rng) == Intent::RaiseTo(u32::MAX)).count() as f64 / 4000.0
+    }
+
+    /// The first player of a 6-max hand with `hole` and `stack` chips, unopened: its intents over 4,000 draws.
+    fn unopened_intents(m: &Model, hole: &str, stack: u32) -> Vec<Intent> {
+        let cards = parse_cards(hole).expect("cards parse");
+        let mut deck: Vec<u8> = (0..52u8).filter(|c| !cards.contains(c)).collect();
+        // seat 0 (under the gun with the button at seat 3) holds the cards
+        deck.insert(0, cards[0]);
+        deck.insert(1, cards[1]);
+        let deck: [u8; 52] = deck.try_into().expect("52 cards");
+        let cfg = HandConfig { num_players: 6, stack: 100_000, ..HandConfig::default() };
+        let h = Hand::new_with_stacks(&cfg, 3, deck, &[stack, 10_000, 10_000, 10_000, 10_000, 10_000]);
+        assert_eq!((h.to_act(), h.n_raises()), (0, 0));
+        let mut rng = SmallRng::seed_from_u64(4);
+        (0..4000).map(|_| intent_by(m, &h, NO_BOT, &mut rng)).collect()
+    }
+
+    #[test]
+    fn shoves_by_depth_stay_out_of_the_json_unset_and_set_own_every_preflop_all_in() {
+        assert!(!serde_json::to_string(&Model::default()).expect("json").contains("shoves"), "unset, old hashes hold");
+        // unopened under 25 bb: any hand 10%, the strongest 20% of reads half the time; 25-60 bb nothing
+        let mut cells = [[(0.0, 0.0, 0.0); 4]; 3];
+        cells[0][0] = (0.2, 0.5, 0.1);
+        cells[1][0] = (0.0, 0.0, 0.05);
+        let m = Model { shoves: Some(cells), ..Model::default() };
+        let all_in = |v: &[Intent]| v.iter().filter(|&&i| i == Intent::RaiseTo(u32::MAX)).count() as f64 / v.len() as f64;
+        let junk = all_in(&unopened_intents(&m, "7c 2d", 2_000));
+        let aces = all_in(&unopened_intents(&m, "Ac Ad", 2_000));
+        let deep = all_in(&unopened_intents(&m, "Ac Ad", 3_000));
+        assert!((junk - 0.1).abs() < 0.015, "20 bb 7-2 unopened shoves {junk}");
+        assert!((aces - 0.55).abs() < 0.03, "20 bb aces unopened shove {aces}");
+        assert_eq!(deep, 0.0, "30 bb aces never shove unopened in this model");
+        // over an open: the cell's 5% at 20 bb (not short_shove's 3%); at 100 bb none, re-raises sized
+        let short = shoves_over_an_open_by(&m, 2_000);
+        let deep = shoves_over_an_open_by(&m, 10_000);
+        assert!((short - 0.05).abs() < 0.012, "20 bb 7-2 shoves over an open {short}");
+        assert_eq!(deep, 0.0, "100 bb 7-2 never shoves over an open in this model");
     }
 
     #[test]
