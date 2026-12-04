@@ -122,6 +122,11 @@ pub struct Model {
     /// middling hand to a jam now and then but aces almost never. 1 keeps the models before it as they were.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub preflop_power: f64,
+    /// Preflop as a population of player types, each player one type for the whole hand (m21; see
+    /// [`crate::brasa_types`]): when set, it replaces `unopened`, `facing_raise`, `bb_raise`, `preflop_noise` and
+    /// `short_shove`; postflop stays this model's. Absent it stays out of the JSON, so earlier models keep their hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflop_types: Option<crate::brasa_types::PreflopTypes>,
 }
 
 fn is_zero(x: &f64) -> bool {
@@ -213,6 +218,7 @@ impl Default for Model {
             facing_raise_invested: None,
             preflop_guess: 0.0,
             preflop_power: 1.0,
+            preflop_types: None,
         }
     }
 }
@@ -251,7 +257,7 @@ const RERAISE_QUANTILES: [f64; 5] = [0.1, 0.25, 0.5, 0.75, 0.9];
 
 /// One Brasa re-raise of the street's bet: all in with the chance `all_in`, else a multiple of the bet drawn from the
 /// live percentiles `xs` (linear between them, flat beyond).
-fn reraise(h: &Hand, all_in: f64, xs: &[f64; 5], rng: &mut SmallRng) -> Intent {
+pub(crate) fn reraise(h: &Hand, all_in: f64, xs: &[f64; 5], rng: &mut SmallRng) -> Intent {
     if rng.random::<f64>() < all_in {
         return Intent::RaiseTo(u32::MAX);
     }
@@ -499,6 +505,9 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     let p = h.to_act();
     let bb = h.big_blind();
     if h.street() == Street::Preflop {
+        if let Some(types) = &m.preflop_types {
+            return types.intent(h, rng);
+        }
         let r = if m.preflop_guess > 0.0 && rng.random::<f64>() < m.preflop_guess {
             rng.random::<f64>().powf(m.preflop_power)
         } else {

@@ -93,6 +93,12 @@ pub struct Hand {
     terminal: bool,
     /// The house's cut of every contested pot, in basis points (500 = 5%); 0 trains and plays rake free.
     rake_bp: u32,
+    /// Each seat's Brasa player type for this hand ([`crate::brasa_types`]); `u8::MAX` = not set, and a typed model
+    /// then draws it from the hand's deal.
+    types: [u8; MAX_PLAYERS],
+    /// Seats that put chips in preflop by choice (a call of a bet, a limp or a raise), as bits: a typed model reads a
+    /// raise faced after investing by thresholds of its own.
+    preflop_invested: u16,
 }
 
 impl Hand {
@@ -144,6 +150,8 @@ impl Hand {
             live_at_bet: 0,
             terminal: false,
             rake_bp: 0,
+            types: [u8::MAX; MAX_PLAYERS],
+            preflop_invested: 0,
         };
         h.stacks[..n].copy_from_slice(stacks);
 
@@ -168,6 +176,11 @@ impl Hand {
         debug_assert!(!self.terminal, "apply on terminal hand");
         let p = self.to_act;
         debug_assert!(!self.folded[p] && !self.allin[p]);
+        if self.street == Street::Preflop
+            && (matches!(a, PlayerAction::RaiseTo(_)) || (a == PlayerAction::CheckCall && self.to_call() > 0))
+        {
+            self.preflop_invested |= 1 << p;
+        }
 
         match a {
             PlayerAction::Fold => {
@@ -494,6 +507,22 @@ impl Hand {
     }
 
     // --- accessors -------------------------------------------------------
+
+    /// The Brasa player type seat `p` plays this hand, if one was set ([`Hand::set_seat_type`]).
+    pub fn seat_type(&self, p: usize) -> Option<usize> {
+        (self.types[p] != u8::MAX).then_some(usize::from(self.types[p]))
+    }
+
+    /// Set (or with None clear) the Brasa player type seat `p` plays this hand: a caller who knows the seat's type
+    /// (or drew it from what the seat did) sets it; unset, a typed model draws it from the deal.
+    pub fn set_seat_type(&mut self, p: usize, t: Option<usize>) {
+        self.types[p] = t.map_or(u8::MAX, |t| u8::try_from(t).expect("fewer than 255 types"));
+    }
+
+    /// Whether seat `p` put chips in preflop by choice: called a bet, limped or raised (posting a blind is not).
+    pub fn invested_preflop(&self, p: usize) -> bool {
+        self.preflop_invested & (1 << p) != 0
+    }
 
     pub fn num_players(&self) -> usize {
         self.n
