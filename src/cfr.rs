@@ -2336,7 +2336,12 @@ mod tests {
         t.cfg.prune_after = 1_000; // prune almost from the start
         t.cfg.prune_threshold = -1.0; // ...anything with negative regret
         t.cfg.pluribus_prune = true;
-        t.run(60_000, &|_| {});
+        // One thread and 200k iterations. The traversals share the regret tables, so with several threads the run
+        // depends on how their updates interleave: at 60k iterations 2-12% of runs on a loaded machine ended with AA
+        // calling a shove 0.70-0.80 of the time (some 0.10). One thread at 60k was reproducible but still seed luck
+        // (3 of 16 seeds failed: AA call 0.64, button AA fold 0.14 and 0.45); one thread at 200k passes every one of
+        // 16 seeds with AA calling 0.90-0.98 and the button folding AA at most 0.063.
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| t.run(200_000, &|_| {}));
         let aa = preflop_bucket([make_card(12, 0), make_card(12, 1)]);
         let shove_hist = [AbsAction::AllIn.token()];
         let aa_call = t.avg_strategy(aa, &shove_hist).expect("AA-vs-shove visited");
@@ -2386,7 +2391,11 @@ mod tests {
     fn multiway_focus_keeps_the_fixed_point() {
         let mut t = push_fold_trainer();
         t.cfg.multiway_focus = 0.6;
-        t.run(120_000, &|_| {}); // importance weights add variance: extra margin
+        // importance weights add variance: extra margin. One thread: the traversals share the regret tables, so with
+        // several the run depends on how their updates interleave (on a loaded machine 1 of 3 runs failed; over 12
+        // seeds 1 failed, 72o calling 0.48). On one thread the run is reproducible and 12 of 12 seeds pass (72o calls
+        // at most 0.17, AA calls 0.999+). More iterations don't settle 72o: at 300k one seed of 12 calls 0.26.
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| t.run(120_000, &|_| {}));
         let aa = preflop_bucket([make_card(12, 0), make_card(12, 1)]);
         let shove_hist = [AbsAction::AllIn.token()];
         let aa_call = t.avg_strategy(aa, &shove_hist).expect("AA-vs-shove visited");
