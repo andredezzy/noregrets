@@ -151,12 +151,19 @@ pub struct Model {
 /// continue threshold and `raise[line][size]` on the raise threshold; line as [`preflop_line`], size 0 under 25 big
 /// blinds and 1 from 25, band the effective depth of the bet faced (the player's chips, capped at the bet to match)
 /// under 25, 60, 100 big blinds or more: facing under 25 big blinds the band is always the first, so
-/// `cont[line][0][1..]` never apply.
+/// `cont[line][0][1..]` never apply. `cont_bot` and `raise_bot` (W* v1.2c), when set, multiply them again when the
+/// raise faced is our bot's (`h.aggressor() == Some(bot)`, as `facing_bot` postflop): live players facing a 40 bb+ jam
+/// continued far less against ours than against another player's at the same line and depth (an opener at 100+ bb
+/// 24% vs 49%, 2026-12-04).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FacingRaiseLines {
     pub cont: [[[f64; 4]; 2]; 4],
     pub raise: [[f64; 2]; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cont_bot: Option<[[[f64; 4]; 2]; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise_bot: Option<[[f64; 2]; 4]>,
 }
 
 /// The player's own preflop line before its decision: 0 fresh (no chips in by choice), 1 called (a limp or a call,
@@ -173,8 +180,9 @@ pub fn preflop_line(h: &Hand, p: usize) -> usize {
     }
 }
 
-/// `(raise, cont)` facing a raise scaled by [`Model::facing_raise_lines`] for the player to act at `h`, when set.
-fn by_line(m: &Model, h: &Hand, (raise, cont): (f64, f64)) -> (f64, f64) {
+/// `(raise, cont)` facing a raise scaled by [`Model::facing_raise_lines`] for the player to act at `h`, when set; `bot`
+/// our seat, for the multipliers facing our raise.
+fn by_line(m: &Model, h: &Hand, bot: usize, (raise, cont): (f64, f64)) -> (f64, f64) {
     let Some(fl) = &m.facing_raise_lines else {
         return (raise, cont);
     };
@@ -185,7 +193,11 @@ fn by_line(m: &Model, h: &Hand, (raise, cont): (f64, f64)) -> (f64, f64) {
     // effective depth of the bet faced: the player's chips at the hand's start, capped at the bet to match
     let depth = (h.stack(p) + h.hand_commit(p)).min(h.current_bet());
     let band = SHOVE_BANDS_BB.iter().position(|&b| depth < b * bb).unwrap_or(SHOVE_BANDS_BB.len());
-    (raise * fl.raise[line][size], cont * fl.cont[line][size][band])
+    let (raise, cont) = (raise * fl.raise[line][size], cont * fl.cont[line][size][band]);
+    match (&fl.raise_bot, &fl.cont_bot) {
+        (Some(rb), Some(cb)) if h.aggressor() == Some(bot) => (raise * rb[line][size], cont * cb[line][size][band]),
+        _ => (raise, cont),
+    }
 }
 
 fn is_zero(x: &f64) -> bool {
@@ -607,6 +619,7 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
             by_line(
                 m,
                 h,
+                bot,
                 match &m.facing_raise_invested {
                     Some(invested) if invested_preflop(h, p) => invested[(raises - 1).min(1)][z],
                     _ => m.facing_raise[(raises - 1).min(1)][z],
@@ -690,16 +703,16 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
 /// added to the raise. A raise the player cannot make is a call, as the engine plays it; the raise's size is left
 /// out, as it does not depend on the hand. With it, the hands a player holds given what it did are weighed exactly,
 /// where the simulator would sample them ([`preflop_move_chances`] with the sized raise and the all in summed).
-pub fn preflop_likelihood(m: &Model, h: &Hand, rank: f64) -> [f64; 3] {
-    let [fold, call, sized, all_in] = preflop_move_chances(m, h, rank);
+pub fn preflop_likelihood(m: &Model, h: &Hand, rank: f64, bot: usize) -> [f64; 3] {
+    let [fold, call, sized, all_in] = preflop_move_chances(m, h, rank, bot);
     [fold, call, sized + all_in]
 }
 
 /// [`preflop_likelihood`] with the raise split in two: (fold, call, a sized raise, all in). All in: a short stack's
 /// shove ([`Model::short_shove`]) and a re-raise's all-in share ([`THREE_BET_ALL_IN`], [`FOUR_BET_ALL_IN`]), or, when
 /// the model sets them, [`Model::shoves`] alone; a sized raise that happens to cover the stack counts as sized. A raise
-/// the player cannot make is a call.
-pub fn preflop_move_chances(m: &Model, h: &Hand, rank: f64) -> [f64; 4] {
+/// the player cannot make is a call. `bot` is our seat, as [`intent_by`] takes it (a seat past the table's: none).
+pub fn preflop_move_chances(m: &Model, h: &Hand, rank: f64, bot: usize) -> [f64; 4] {
     let below = |t: f64| normal_below(t - rank, m.preflop_noise);
     let can_raise = h.raise_bounds().is_some();
     let moves = |fold: f64, call: f64, sized: f64, all_in: f64| {
@@ -730,7 +743,7 @@ pub fn preflop_move_chances(m: &Model, h: &Hand, rank: f64) -> [f64; 4] {
     } else {
         let size = h.current_bet() / bb;
         let z = RAISE_SIZES_BB.iter().position(|&b| size < b).unwrap_or(RAISE_SIZES_BB.len());
-        by_line(m, h, m.facing_raise[(raises - 1).min(1)][z])
+        by_line(m, h, bot, m.facing_raise[(raises - 1).min(1)][z])
     };
     let raise = raise.min(cont);
     // the chance the read lands in [lo, hi) and no ranged shove takes it
@@ -847,7 +860,7 @@ mod tests {
         for (name, h) in &spots {
             let p = h.to_act();
             let rank = preflop_rank(h.hole(p));
-            let want = preflop_likelihood(&m, h, rank);
+            let want = preflop_likelihood(&m, h, rank, 9);
             assert!((want.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name}: {want:?}");
             let draws = 40_000;
             let mut seen = [0usize; 3];
@@ -901,7 +914,7 @@ mod tests {
                 ];
                 for (name, h) in &spots {
                     let p = h.to_act();
-                    let want = preflop_move_chances(m, h, preflop_rank(h.hole(p)));
+                    let want = preflop_move_chances(m, h, preflop_rank(h.hole(p)), 9);
                     assert!((want.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name}: {want:?}");
                     let draws = 40_000;
                     let mut seen = [0usize; 4];

@@ -151,7 +151,7 @@ pub fn model_ranges(m: &Model, tracker: &RangeTracker, moves: &[Move], hero: usi
             return Err(format!("seat {p} moved after preflop: model holes read preflop lines only"));
         }
         let mv = move_index(h, *a);
-        let like: Vec<f64> = ranks.iter().map(|&r| preflop_move_chances(m, h, r)[mv]).collect();
+        let like: Vec<f64> = ranks.iter().map(|&r| preflop_move_chances(m, h, r, hero)[mv]).collect();
         out.observe_likelihood(*p, &like);
     }
     match (0..n).find(|&p| p != hero && out.seat_weights(p).iter().sum::<f64>() <= 0.0) {
@@ -455,7 +455,7 @@ mod tests {
         for p in [0, 1, 2, 4, 5] {
             let want: Vec<f64> = combos
                 .iter()
-                .map(|&c| moves.iter().filter(|(q, _, _)| *q == p).map(|(_, h, a)| preflop_move_chances(&m, h, preflop_rank(c))[move_index(h, *a)]).product())
+                .map(|&c| moves.iter().filter(|(q, _, _)| *q == p).map(|(_, h, a)| preflop_move_chances(&m, h, preflop_rank(c), 3)[move_index(h, *a)]).product())
                 .collect();
             let (got, want) = (norm(own.seat_weights(p)), norm(&want));
             assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-12), "seat {p}");
@@ -466,7 +466,7 @@ mod tests {
         let (_, all_in) = h.raise_bounds().expect("we can raise");
         h.apply(PlayerAction::RaiseTo(all_in));
         assert_eq!(h.to_act(), 4);
-        let cont = |c: [u8; 2]| 1.0 - preflop_move_chances(&m, &h, preflop_rank(c))[0];
+        let cont = |c: [u8; 2]| 1.0 - preflop_move_chances(&m, &h, preflop_rank(c), 3)[0];
         let w = own.seat_weights(4);
         let want = combos.iter().zip(w).map(|(&c, &x)| x * cont(c)).sum::<f64>() / w.iter().sum::<f64>();
         let mut rng = SmallRng::seed_from_u64(7);

@@ -112,10 +112,10 @@ fn opponents_continue_against_our_jam_with_the_trackers_holes_and_the_models_own
                 None if invested_preflop(&before, p) => "called",
                 None => "fresh",
             };
-            let cont = |rank: f64| 1.0 - preflop_move_chances(&m, &hp, rank)[0];
+            let cont = |rank: f64| 1.0 - preflop_move_chances(&m, &hp, rank, root.hero)[0];
             let (mut num, mut den) = (0.0, 0.0);
             for &(_, rank) in &combos {
-                let w: f64 = line[p].iter().map(|(s, mv)| preflop_move_chances(&m, s, rank)[*mv]).product();
+                let w: f64 = line[p].iter().map(|(s, mv)| preflop_move_chances(&m, s, rank, root.hero)[*mv]).product();
                 den += w;
                 num += w * cont(rank);
             }

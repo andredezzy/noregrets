@@ -6,7 +6,8 @@
 //! big blind's option and, for a model with [`Model::facing_raise_lines`] (W* v1.2), in every line x size x chips
 //! cell of it a decision can reach (a fresh player, a limper, an opener and a 3-bettor, each facing a small raise
 //! and a 150 bb jam, so the jam's effective depth spans every band), and asks each move's sampled share to sit within
-//! 5 standard errors of the computed chance, hand by hand, and within 0.3 point pooled by cell. It also asks that the model sets none of the parts
+//! 5 standard errors of the computed chance, hand by hand, and within 0.3 point pooled by cell. With
+//! `cont_bot` set (W* v1.2c) every raise faced is drawn twice: our bot at no seat, then our bot the raiser. It also asks that the model sets none of the parts
 //! [`preflop_move_chances`] leaves out (m21 types, a guessed read, a read power, raises faced after chips in), so the
 //! check covers every preflop move the file makes. Run on the training machine:
 //! `WSTAR_MODEL=<model file> cargo test --release --test wstar_parity -- --ignored --nocapture`
@@ -66,6 +67,8 @@ fn intent_by_plays_the_move_chances_the_jam_check_scored() {
         ("a 3-bettor facing a 4-bet jam", vec![raise(250), raise(800), f, f, f, f, raise(15_000)], Some(2)),
     ];
     let mut lines_covered = [[[false; 4]; 2]; 4];
+    let mut bot_covered = [[[false; 4]; 2]; 4];
+    let with_bot = m.facing_raise_lines.as_ref().is_some_and(|fl| fl.cont_bot.is_some());
     let mut rng = SmallRng::seed_from_u64(11);
     let mut deck: [Card; 52] = std::array::from_fn(|i| i as Card);
     let mut failed = Vec::new();
@@ -93,26 +96,37 @@ fn intent_by_plays_the_move_chances_the_jam_check_scored() {
                 if let Some(r) = row {
                     covered[*r][band] = true;
                 }
-                if h.n_raises() > 0 && !h.can_check() {
+                let facing = h.n_raises() > 0 && !h.can_check();
+                let cell = facing.then(|| {
                     let depth = chips.min(h.current_bet());
                     let eff = SHOVE_BANDS_BB.iter().position(|&b| depth < b * BB).unwrap_or(SHOVE_BANDS_BB.len());
-                    lines_covered[preflop_line(&h, seat)][usize::from(h.current_bet() >= 25 * BB)][eff] = true;
+                    (preflop_line(&h, seat), usize::from(h.current_bet() >= 25 * BB), eff)
+                });
+                if let Some((l, s, b)) = cell {
+                    lines_covered[l][s][b] = true;
                 }
-                let chances = preflop_move_chances(&m, &h, preflop_rank(h.hole(seat)));
-                assert!((chances.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name} {chips_bb} bb: {chances:?}");
-                let mut seen = [0usize; 4];
-                for _ in 0..DRAWS {
-                    seen[move_of(&h, intent_by(&m, &h, 9, &mut rng))] += 1;
-                }
-                for j in 0..4 {
-                    let p = chances[j];
-                    let share = seen[j] as f64 / DRAWS as f64;
-                    let se = (p * (1.0 - p) / DRAWS as f64).sqrt();
-                    if (share - p).abs() > 5.0 * se + 1e-4 {
-                        failed.push(format!("{name} {chips_bb} bb move {j}: sampled {share:.4}, computed {p:.4}"));
+                // our bot at no seat (9), then, facing a raise with the bot multipliers set, our bot the raiser
+                let bots: Vec<usize> = std::iter::once(9).chain(h.aggressor().filter(|_| with_bot && facing)).collect();
+                for &bot in &bots {
+                    if let (true, Some((l, s, b))) = (bot != 9, cell) {
+                        bot_covered[l][s][b] = true;
                     }
-                    want[j] += p / DECKS as f64;
-                    got[j] += share / DECKS as f64;
+                    let chances = preflop_move_chances(&m, &h, preflop_rank(h.hole(seat)), bot);
+                    assert!((chances.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{name} {chips_bb} bb: {chances:?}");
+                    let mut seen = [0usize; 4];
+                    for _ in 0..DRAWS {
+                        seen[move_of(&h, intent_by(&m, &h, bot, &mut rng))] += 1;
+                    }
+                    for j in 0..4 {
+                        let p = chances[j];
+                        let share = seen[j] as f64 / DRAWS as f64;
+                        let se = (p * (1.0 - p) / DRAWS as f64).sqrt();
+                        if (share - p).abs() > 5.0 * se + 1e-4 {
+                            failed.push(format!("{name} {chips_bb} bb bot {bot} move {j}: sampled {share:.4}, computed {p:.4}"));
+                        }
+                        want[j] += p / (DECKS * bots.len()) as f64;
+                        got[j] += share / (DECKS * bots.len()) as f64;
+                    }
                 }
             }
             let pct = |v: [f64; 4]| v.map(|x| format!("{:7.3}", 100.0 * x)).join(" ");
@@ -131,6 +145,13 @@ fn intent_by_plays_the_move_chances_the_jam_check_scored() {
         let missed = (0..4).flat_map(|l| (0..2).flat_map(move |s| (0..4).map(move |b| (l, s, b))));
         let missed: Vec<_> = missed.filter(|&(l, s, b)| reachable(s, b) && !lines_covered[l][s][b]).collect();
         assert!(missed.is_empty(), "line cells (line, size, band) left unchecked: {missed:?}");
+        if with_bot {
+            let missed: Vec<_> = (0..4)
+                .flat_map(|l| (0..2).flat_map(move |s| (0..4).map(move |b| (l, s, b))))
+                .filter(|&(l, s, b)| reachable(s, b) && !bot_covered[l][s][b])
+                .collect();
+            assert!(missed.is_empty(), "facing-our-bot cells (line, size, band) left unchecked: {missed:?}");
+        }
     }
     assert!(failed.is_empty(), "the engine strays from the move chances:\n{}", failed.join("\n"));
 }
