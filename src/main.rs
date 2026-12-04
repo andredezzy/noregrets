@@ -569,6 +569,10 @@ enum Cmd {
         patch: Vec<String>,
         #[arg(long)]
         out: String,
+        /// Writes each left-out key (hex), a tab, and `missing` (not in the blueprint) or `other-count` (held with
+        /// another action count), one a line.
+        #[arg(long)]
+        skipped: Option<String>,
     },
     /// Print blueprint statistics.
     Inspect {
@@ -1518,7 +1522,7 @@ fn main() {
             }
         }
 
-        Cmd::PatchMap { blueprint, patch, out } => {
+        Cmd::PatchMap { blueprint, patch, out, skipped } => {
             let unhex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex key")).collect::<Vec<u8>>();
             let mut patches = Vec::new();
             for file in &patch {
@@ -1537,8 +1541,23 @@ fn main() {
                     }
                 }
             }
-            let (replaced, skipped) = pluribus::cfr::StrategyMap::write_patched(&blueprint, &out, &patches).unwrap_or_else(|e| die(&format!("cannot patch {blueprint} into {out}: {e}")));
-            println!("{out}: {replaced} infosets replaced, {skipped} not in {blueprint} (or with another action count) left out");
+            let done = pluribus::cfr::StrategyMap::write_patched(&blueprint, &out, &patches).unwrap_or_else(|e| die(&format!("cannot patch {blueprint} into {out}: {e}")));
+            if let Some(path) = skipped {
+                use std::io::Write;
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                let mut w = std::io::BufWriter::new(std::fs::File::create(&path).unwrap_or_else(|e| die(&format!("cannot write {path}: {e}"))));
+                for (kind, ids) in [("missing", &done.missing), ("other-count", &done.other_count)] {
+                    for &i in ids {
+                        writeln!(w, "{}\t{kind}", hex(&patches[i].0)).unwrap_or_else(|e| die(&format!("cannot write {path}: {e}")));
+                    }
+                }
+            }
+            println!(
+                "{out}: {} infosets replaced, {} not in {blueprint} and {} with another action count left out",
+                done.replaced,
+                done.missing.len(),
+                done.other_count.len()
+            );
         }
 
         Cmd::Inspect { blueprint } => {

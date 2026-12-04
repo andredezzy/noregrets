@@ -31,6 +31,15 @@ pub struct StrategyMap {
     added: usize,
 }
 
+/// What [`StrategyMap::write_patched`] did: the patches it wrote, and the ones it left out, by their index in the patches:
+/// keys the source does not hold, and keys it holds with another action count.
+#[derive(Debug)]
+pub struct Patched {
+    pub replaced: usize,
+    pub missing: Vec<usize>,
+    pub other_count: Vec<usize>,
+}
+
 impl StrategyMap {
     pub fn with_capacity(n: usize) -> Self {
         StrategyMap { groups: Groups::default(), loose: Loose::with_capacity(n), added: 0 }
@@ -594,16 +603,17 @@ impl StrategyMap {
     /// Writes to `out` the mapped strategies file `src` with the probabilities of `patches`' keys replaced, for each key
     /// the file holds with as many actions; the layout stays the file's, so every other byte is copied as it is (on
     /// APFS a clone: no second copy on disk) and `src` is only read. Returns how many keys were replaced and skipped.
-    pub fn write_patched(src: &str, out: &str, patches: &[(Vec<u8>, Vec<f32>)]) -> std::io::Result<(usize, usize)> {
+    pub fn write_patched(src: &str, out: &str, patches: &[(Vec<u8>, Vec<f32>)]) -> std::io::Result<Patched> {
         use std::io::{Seek, SeekFrom, Write};
         let (map, _) = StrategyMap::map(src)?;
         let base = map.groups.map.as_ref().ok_or_else(|| std::io::Error::other(format!("{src}: not mapped")))?.as_ptr() as usize;
         let mut writes = Vec::new();
-        let mut skipped = 0;
-        for (key, probs) in patches {
+        let (mut missing, mut other_count) = (Vec::new(), Vec::new());
+        for (i, (key, probs)) in patches.iter().enumerate() {
             match map.get(key) {
                 Some(old) if old.len() == probs.len() => writes.push(((old.as_ptr() as usize - base) as u64, probs)),
-                _ => skipped += 1,
+                Some(_) => other_count.push(i),
+                None => missing.push(i),
             }
         }
         drop(map);
@@ -616,7 +626,7 @@ impl StrategyMap {
             }
         }
         f.into_inner().map_err(std::io::Error::other)?.sync_all()?;
-        Ok((writes.len(), skipped))
+        Ok(Patched { replaced: writes.len(), missing, other_count })
     }
 
     pub fn map(path: &str) -> std::io::Result<(StrategyMap, Vec<u8>)> {
@@ -835,9 +845,9 @@ mod tests {
         let (key, probs) = all[0].clone();
         let new: Vec<f32> = probs.iter().rev().copied().collect();
         let patches = vec![(key.clone(), new.clone()), (make_key(9, &[1, 2, 3]).to_vec(), vec![1.0]), (key.clone(), vec![1.0; probs.len() + 1])];
-        let (replaced, skipped) = StrategyMap::write_patched(src, out, &patches).unwrap();
-        // the first replaced, the unknown key and the one with another action count skipped
-        assert_eq!((replaced, skipped), (1, 2));
+        let done = StrategyMap::write_patched(src, out, &patches).unwrap();
+        // the first replaced, the unknown key and the one with another action count left out, each named
+        assert_eq!((done.replaced, done.missing, done.other_count), (1, vec![1], vec![2]));
         let (patched, tail) = StrategyMap::map(out).unwrap();
         assert_eq!(tail, b"tail");
         assert_eq!(patched.get(&key), Some(&new[..]));
