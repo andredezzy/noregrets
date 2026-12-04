@@ -221,7 +221,7 @@ fn play_one_aivat(
                         continue;
                     }
                     let mut sim = table.real.clone();
-                    sim.apply(policy.abs.concrete(&table.real, cand));
+                    sim.apply(Table::concrete_or_call(&table.real, cand, &policy.abs));
                     let v = v_est(&sim, hero, ac.runouts, rng);
                     expect += probs[j] * v;
                     if j == idx {

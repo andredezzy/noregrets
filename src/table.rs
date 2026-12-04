@@ -57,7 +57,7 @@ impl Table {
     /// legality after off-tree drift (e.g. the shadow is already all-in
     /// while the real hand can still raise); the caller chose `a` from ONE
     /// hand's menu, so the other must degrade gracefully rather than panic.
-    fn concrete_or_call(h: &Hand, a: AbsAction, abs: &Abstraction) -> PlayerAction {
+    pub(crate) fn concrete_or_call(h: &Hand, a: AbsAction, abs: &Abstraction) -> PlayerAction {
         match a {
             AbsAction::Bet(_) | AbsAction::AllIn if h.raise_bounds().is_none() => {
                 PlayerAction::CheckCall
@@ -545,6 +545,27 @@ mod tests {
     use crate::cfr::Blueprint;
     use crate::engine::Street;
     use std::collections::HashMap;
+
+    /// A raise chosen from one hand's menu, on a real hand where only a short all-in came since its player acted, is
+    /// the call the engine plays, not a panic: the shadow, at equal stacks, still offers raises there.
+    #[test]
+    fn a_raise_on_a_real_hand_facing_only_a_short_all_in_since_it_acted_is_a_call() {
+        let abs = abs_small();
+        let cfg = HandConfig { num_players: 3, stack: 2_000, sb: 50, bb: 100 };
+        let mut t = Table::new(&cfg, 0, crate::cards::fresh_deck());
+        t.real = Hand::new_with_stacks(&cfg, 0, crate::cards::fresh_deck(), &[2_000, 2_000, 250]);
+        for _ in 0..3 {
+            t.real.apply(PlayerAction::CheckCall);
+        }
+        t.real.apply(PlayerAction::RaiseTo(100)); // the small blind bets the flop
+        t.real.apply(PlayerAction::RaiseTo(150)); // the big blind's short all-in
+        t.real.apply(PlayerAction::CheckCall); // the button calls
+        assert_eq!((t.real.to_act(), t.real.raise_bounds()), (1, None));
+        for a in [AbsAction::Bet(2), AbsAction::AllIn] {
+            assert_eq!(Table::concrete_or_call(&t.real, a, &abs), PlayerAction::CheckCall, "{a:?}");
+        }
+        assert!(matches!(Table::concrete_or_call(&t.shadow, AbsAction::AllIn, &abs), PlayerAction::RaiseTo(_)));
+    }
 
     fn abs_small() -> Abstraction {
         Abstraction::new(AbsConfig {
