@@ -192,14 +192,24 @@ impl std::str::FromStr for Baseline {
 
 /// A baseline opponent's action at `h` against `bot`, the seat being evaluated or trained.
 pub fn baseline_action(b: Baseline, h: &Hand, bot: usize, abs: &Abstraction, rng: &mut SmallRng) -> AbsAction {
+    let acts = abs.abstract_actions(h);
+    baseline_action_with_acts(b, h, bot, abs, &acts, rng)
+}
+
+/// [`baseline_action`] when the caller already computed `acts = abs.abstract_actions(h)`.
+pub fn baseline_action_with_acts(
+    b: Baseline,
+    h: &Hand,
+    bot: usize,
+    abs: &Abstraction,
+    acts: &[AbsAction],
+    rng: &mut SmallRng,
+) -> AbsAction {
     match b {
         Baseline::Caller => AbsAction::CheckCall,
-        Baseline::Brasa => crate::brasa::action(h, bot, abs, rng),
-        Baseline::BrasaBy(m) => crate::brasa::action_by(m, h, bot, abs, rng),
-        Baseline::Random => {
-            let acts = abs.abstract_actions(h);
-            acts[rng.random_range(0..acts.len())]
-        }
+        Baseline::Brasa => crate::brasa::action_by_acts(crate::brasa::model(), h, bot, abs, acts, rng),
+        Baseline::BrasaBy(m) => crate::brasa::action_by_acts(m, h, bot, abs, acts, rng),
+        Baseline::Random => acts[rng.random_range(0..acts.len())],
     }
 }
 

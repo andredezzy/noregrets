@@ -293,6 +293,7 @@ mod tests {
                 final_iteration: false,
                 regrets: crate::bot::Regrets::Plus,
                 brasa: None,
+                exact_model: false,
             },
             alpha: 0.5,
             seed: 42,

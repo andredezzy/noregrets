@@ -14,6 +14,7 @@ pub mod engine;
 pub mod eval;
 pub mod flop;
 pub mod lbr;
+pub mod model_br;
 pub mod net;
 pub mod play;
 pub mod portfolio;
