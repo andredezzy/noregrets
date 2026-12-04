@@ -2,8 +2,8 @@
 //! the engine's chance that it continues, given its line before, against the offline reading
 //! (noregrets-scratch pt/ranges-m21/jamcal21.py --export, jamcheck21.py's model code with the seat-share-by-depth
 //! prior the engine draws types by). Each line of `M21_PARITY`:
-//! `{"row": "60-100 bb", "line": [[option, raises, bet_bb, chips_bb, invested, move], ...],
-//!   "jam": [option, raises, bet_bb, chips_bb, invested], "pc": the reading's chance}`,
+//! `{"row": "60-100 bb", "line": [[option, raises, bet_bb, chips_bb, invested, vs_bot, move], ...],
+//!   "jam": [option, raises, bet_bb, chips_bb, invested, vs_bot], "pc": the reading's chance}`,
 //! moves indexed as [`PreflopTypes::moves`] returns them. Passes when every row's mean continue chance sits within
 //! 0.5 point of the reading's. Run on the training machine:
 //! `M21_MODEL=<engine model> M21_PARITY=<file> cargo test --release --test m21_parity -- --ignored --nocapture`
@@ -20,6 +20,7 @@ fn spot(a: &Value) -> Spot {
         bet_bb: a[2].as_f64().unwrap(),
         chips_bb: a[3].as_f64().unwrap(),
         invested: a[4].as_bool().unwrap(),
+        vs_bot: a[5].as_bool().unwrap(),
     }
 }
 
@@ -33,7 +34,7 @@ fn continue_chance(pt: &PreflopTypes, count: &[usize], line: &[Value], jam: &Spo
             let rank = pt.jam_ranks[c].0;
             let mut w = share * n as f64;
             for d in line {
-                w *= pt.moves(t, &spot(d), rank)[d[5].as_u64().unwrap() as usize];
+                w *= pt.moves(t, &spot(d), rank)[d[6].as_u64().unwrap() as usize];
             }
             den += w;
             num += w * (1.0 - pt.moves(t, jam, rank)[0]);
