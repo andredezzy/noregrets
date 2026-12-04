@@ -139,20 +139,29 @@ impl Nodes {
         let shard = self.shard(hash);
         let mut values = [0.0f64; 2 * MAX_ACTS];
         if let Some(r) = shard.read().unwrap().table.find(hash, |r| r.key() == key) {
-            r.read(&mut values[..2 * n]);
-            out.copy_from_slice(&values[..n]);
-            return;
+            if r.actions() == n {
+                r.read(&mut values[..2 * n]);
+                out.copy_from_slice(&values[..n]);
+                return;
+            }
         }
         let mut s = shard.write().unwrap();
         let Shard { table, arena } = &mut *s;
-        match table.find(hash, |r| r.key() == key) {
-            Some(r) => {
+        let zero = [0.0f64; MAX_ACTS];
+        match table.find_mut(hash, |r| r.key() == key) {
+            Some(r) if r.actions() == n => {
                 r.read(&mut values[..2 * n]);
                 out.copy_from_slice(&values[..n]);
             }
+            // WARNING: a node of another action count comes from a checkpoint whose engine offered other actions at
+            // this spot (a rules fix, a new menu). Its values split at its own count would hand this spot another
+            // spot's regrets and strategy sums, silently: it starts over at zero.
+            Some(r) => {
+                *r = NodeRecord::node(arena, key, &zero[..n], &zero[..n]);
+                out.fill(0.0);
+            }
             None => {
-                let zero = &values[..n];
-                let fresh = NodeRecord::node(arena, key, zero, zero);
+                let fresh = NodeRecord::node(arena, key, &zero[..n], &zero[..n]);
                 table.insert_unique(hash, fresh, |r| self.hash(r.key()));
                 out.fill(0.0);
             }
@@ -2200,6 +2209,30 @@ mod tests {
         assert_eq!(solver.blueprint_hist(&leaf, &pot).as_ref(), pot.as_slice());
         let same_menu = Trainer::new(bp_abs.clone(), TrainConfig::default());
         assert!(matches!(same_menu.blueprint_hist(&leaf, &overbet), Cow::Borrowed(_)));
+    }
+
+    /// A node a checkpoint stored with another action count (an engine whose rules offered other actions there)
+    /// starts over at zero when the spot reads it, instead of handing it values split at the old count; a node of
+    /// the spot's count keeps its values.
+    #[test]
+    fn a_node_stored_with_another_action_count_starts_over_at_zero() {
+        let nodes = Nodes::new();
+        nodes.insert(b"spot", &[1.0, -2.0, 3.0], &[4.0, 5.0, 6.0]);
+        let mut same = [0.0; 3];
+        nodes.regrets(b"spot", &mut same);
+        assert_eq!(same, [1.0, -2.0, 3.0]);
+        let mut fewer = [9.0; 2];
+        nodes.regrets(b"spot", &mut fewer);
+        assert_eq!(fewer, [0.0, 0.0]);
+        assert_eq!(nodes.strat(b"spot"), Some(vec![0.0, 0.0]));
+        assert_eq!(nodes.len(), 1);
+        nodes.update(b"spot", |regret, strat| {
+            assert_eq!((regret.len(), strat.len()), (2, 2));
+            regret[1] = 7.0;
+        });
+        let mut after = [0.0; 2];
+        nodes.regrets(b"spot", &mut after);
+        assert_eq!(after, [0.0, 7.0]);
     }
 
     /// A leaf rollout counts each blueprint read, and as unseen the reads that found no strategy and played uniformly:
