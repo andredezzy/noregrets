@@ -4,6 +4,7 @@ pub mod aivat;
 pub mod benchmark;
 pub mod bot;
 pub mod brasa;
+pub mod brasa_types;
 pub mod br;
 pub mod cards;
 pub mod cfr;
