@@ -179,7 +179,8 @@ impl Hand {
             }
             PlayerAction::RaiseTo(x) => match self.raise_bounds() {
                 None => {
-                    // Raising impossible: degrade to call.
+                    // Raising impossible (no chips above the bet, or only a
+                    // short all-in since this player acted): degrade to call.
                     let pay = self.to_call().min(self.stacks[p]);
                     self.commit(p, pay);
                     self.called += pay;
@@ -607,9 +608,15 @@ impl Hand {
     }
 
     /// Legal (min_raise_to, max_raise_to) for the player to act, or None if
-    /// raising is impossible (calling would already be all-in or match exactly).
+    /// raising is impossible: calling would already be all-in or match exactly,
+    /// or the player already acted on this street and faces no full raise since
+    /// (only a short all-in raised it), so may only call or fold.
     pub fn raise_bounds(&self) -> Option<(u32, u32)> {
         let p = self.to_act;
+        // A full raise clears every other player's `acted`; the blinds never set it.
+        if self.acted[p] {
+            return None;
+        }
         let max_to = self.street_commit[p] + self.stacks[p];
         if max_to <= self.current_bet {
             return None;
@@ -889,6 +896,165 @@ mod tests {
         assert_eq!(u[2], 300); // pot 550 (250+250+50) minus own 250
         assert_eq!(u[0], -250);
         assert_eq!(u[1], -50);
+    }
+
+    /// Blinds of 5 and 10, Brasa's R$0.05/0.10 in cents.
+    fn cents(n: usize) -> HandConfig {
+        HandConfig { num_players: n, stack: 10_000, sb: 5, bb: 10 }
+    }
+
+    /// account1 2026-12-04 01:35Z, five-handed: we raised a flop bet to 390, a short stack went
+    /// all in to 640 (250 more, less than our 340 raise), one player called. Brasa answers a
+    /// raise there with "illegal action: you can only call or fold"; the engine offered it and
+    /// the resolve chose it at 100%, so the turn timed out and we folded a strong hand.
+    #[test]
+    fn account1_a_short_all_in_raise_over_our_raise_leaves_us_only_call_or_fold() {
+        // p0 is us in the big blind, p3 the button, p4 the small blind.
+        let mut h = Hand::new_with_stacks(&cents(5), 3, fresh_deck(), &[980, 688, 1651, 1067, 2501]);
+        for _ in 0..4 {
+            h.apply(CheckCall); // p1, p2, p3 limp, p4 completes
+        }
+        h.apply(RaiseTo(48)); // we raise the option
+        for _ in 0..4 {
+            h.apply(CheckCall);
+        }
+        assert_eq!((h.street(), h.pot(), h.to_act()), (Street::Flop, 240, 4));
+        h.apply(RaiseTo(50)); // the small blind bets
+        h.apply(RaiseTo(390)); // we raise by 340
+        h.apply(RaiseTo(640)); // p1 all in, 250 more: less than a full raise
+        assert!(h.all_in(1));
+        h.apply(Fold);
+        h.apply(Fold);
+        assert_eq!(h.to_act(), 4);
+        assert!(h.raise_bounds().is_some(), "our full raise reopened the small blind's raising");
+        h.apply(CheckCall);
+        assert_eq!((h.to_act(), h.to_call(), h.pot(), h.stack(0)), (0, 250, 1910, 542));
+        assert_eq!(h.raise_bounds(), None, "the short all-in did not reopen our raising");
+        h.apply(RaiseTo(932)); // a raise anyway is a call
+        assert_eq!((h.street(), h.street_commit(0), h.stack(0)), (Street::Turn, 0, 292));
+    }
+
+    /// Heads-up: our raise faces a short all-in over it, preflop and on the flop.
+    #[test]
+    fn heads_up_a_short_all_in_over_our_raise_leaves_us_only_call_or_fold() {
+        // Preflop: the button opens to 30 (20 more), the big blind shoves 45 (15 more).
+        let mut h = Hand::new_with_stacks(&cents(2), 0, fresh_deck(), &[1_000, 45]);
+        h.apply(RaiseTo(30));
+        assert_eq!(h.raise_bounds(), Some((45, 45)), "the big blind may only shove short");
+        h.apply(RaiseTo(45));
+        assert_eq!((h.to_act(), h.to_call()), (0, 15));
+        assert_eq!(h.raise_bounds(), None);
+        // Flop: the big blind bets 10, the button raises to 40, the big blind shoves 60 (20 more).
+        let mut h = Hand::new_with_stacks(&cents(2), 0, fresh_deck(), &[1_000, 70]);
+        h.apply(CheckCall);
+        h.apply(CheckCall);
+        assert_eq!((h.street(), h.to_act()), (Street::Flop, 1));
+        h.apply(RaiseTo(10));
+        h.apply(RaiseTo(40));
+        h.apply(RaiseTo(60));
+        assert!(h.all_in(1));
+        assert_eq!((h.to_act(), h.to_call()), (0, 20));
+        assert_eq!(h.raise_bounds(), None);
+    }
+
+    /// A full raise behind our action reopens our raising, heads-up and multiway.
+    #[test]
+    fn a_full_raise_after_our_action_reopens_our_raising() {
+        // Heads-up flop: the big blind bets 10, we raise to 30, the big blind raises to 60 (a full 30 more).
+        let mut h = Hand::new_with_stacks(&cents(2), 0, fresh_deck(), &[1_000, 1_000]);
+        h.apply(CheckCall);
+        h.apply(CheckCall);
+        h.apply(RaiseTo(10));
+        h.apply(RaiseTo(30));
+        h.apply(RaiseTo(60));
+        assert_eq!(h.to_act(), 0);
+        assert_eq!(h.raise_bounds(), Some((90, 990)));
+        // Three-handed flop: we check, the next player bets, the last one raises; we may raise.
+        let mut h = Hand::new_with_stacks(&cents(3), 0, fresh_deck(), &[1_000; 3]);
+        for _ in 0..3 {
+            h.apply(CheckCall);
+        }
+        assert_eq!((h.street(), h.to_act()), (Street::Flop, 1));
+        h.apply(CheckCall); // the small blind checks
+        h.apply(RaiseTo(20)); // the big blind bets
+        h.apply(RaiseTo(60)); // the button raises
+        assert_eq!(h.to_act(), 1);
+        assert_eq!(h.raise_bounds(), Some((100, 990)));
+    }
+
+    /// A short all-in that does not reopen the raising, followed by a full raise from a third
+    /// player that does.
+    #[test]
+    fn a_full_raise_behind_a_short_all_in_reopens_our_raising() {
+        // Flop, three-handed: we (the small blind) bet 100, the big blind shoves 150 (50 more),
+        // the button raises to 400 (250 more than 150, a full raise).
+        let mut h = Hand::new_with_stacks(&cents(3), 0, fresh_deck(), &[2_000, 2_000, 160]);
+        for _ in 0..3 {
+            h.apply(CheckCall);
+        }
+        assert_eq!(h.to_act(), 1);
+        h.apply(RaiseTo(100));
+        h.apply(RaiseTo(150));
+        assert!(h.all_in(2));
+        assert_eq!(h.to_act(), 0);
+        assert!(h.raise_bounds().is_some(), "the button never acted on the flop");
+        h.apply(RaiseTo(400));
+        assert_eq!((h.to_act(), h.to_call()), (1, 300));
+        assert_eq!(h.raise_bounds(), Some((650, 1_990)));
+    }
+
+    /// Short all-ins never add up to reopen the raising: each one leaves whoever already acted
+    /// at call or fold, even once together they come to a full raise. (Brasa refuses a raise
+    /// over a single short all-in; whether it lets several add up is not measured.)
+    #[test]
+    fn short_all_ins_that_add_up_to_a_full_raise_do_not_reopen_our_raising() {
+        // Flop, four-handed: we bet 100, the next two shove 180 and 250, 80 and 70 more.
+        let mut h = Hand::new_with_stacks(&cents(4), 0, fresh_deck(), &[2_000, 2_000, 190, 260]);
+        for _ in 0..4 {
+            h.apply(CheckCall);
+        }
+        assert_eq!(h.to_act(), 1);
+        h.apply(RaiseTo(100));
+        h.apply(RaiseTo(180));
+        h.apply(RaiseTo(250));
+        assert!(h.all_in(2) && h.all_in(3));
+        assert_eq!(h.to_act(), 0);
+        assert!(h.raise_bounds().is_some(), "the button never acted on the flop");
+        h.apply(CheckCall);
+        assert_eq!((h.to_act(), h.to_call()), (1, 150));
+        assert_eq!(h.raise_bounds(), None);
+    }
+
+    /// The blinds are no action: after limps the big blind may raise its option, and a short
+    /// all-in over the blind leaves the limper at call or fold but the big blind its raises.
+    #[test]
+    fn the_big_blind_keeps_its_option_to_raise_and_a_short_all_in_over_a_limp_does_not_reopen_it() {
+        // Four-handed, the button p0: under the gun is p3, the blinds p1 and p2.
+        let mut limped = Hand::new_with_stacks(&cents(4), 0, fresh_deck(), &[1_000; 4]);
+        for _ in 0..3 {
+            limped.apply(CheckCall); // under the gun, the button, the small blind
+        }
+        assert_eq!((limped.to_act(), limped.to_call()), (2, 0));
+        assert_eq!(limped.raise_bounds(), Some((20, 1_000)), "the big blind's option");
+        // Under the gun limps, the button shoves 15: 5 more than the blind's 10.
+        let mut short = Hand::new_with_stacks(&cents(4), 0, fresh_deck(), &[15, 1_000, 1_000, 1_000]);
+        short.apply(CheckCall);
+        short.apply(RaiseTo(15));
+        assert!(short.all_in(0));
+        short.apply(CheckCall); // the small blind
+        assert_eq!(short.to_act(), 2);
+        assert_eq!(short.raise_bounds(), Some((25, 1_000)), "the big blind never acted");
+        short.apply(CheckCall);
+        assert_eq!((short.to_act(), short.to_call()), (3, 5));
+        assert_eq!(short.raise_bounds(), None, "the limper faces only a short all-in");
+        // Under the gun limps, the button raises to 30: a full raise reopens the limper's raising.
+        let mut full = Hand::new_with_stacks(&cents(4), 0, fresh_deck(), &[1_000; 4]);
+        full.apply(CheckCall);
+        full.apply(RaiseTo(30));
+        full.apply(CheckCall);
+        full.apply(CheckCall);
+        assert_eq!(full.to_act(), 3);
+        assert_eq!(full.raise_bounds(), Some((50, 1_000)));
     }
 
     #[test]

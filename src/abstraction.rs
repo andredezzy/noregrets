@@ -1393,6 +1393,27 @@ mod tests {
         Hand::new_with_stacks(&HandConfig::default(), 0, fresh_deck(), &stacks)
     }
 
+    /// Facing only a short all-in over our own raise, every menu is fold and call, and a key
+    /// names that menu (account1 2026-12-04 01:35Z: the resolve raised there at 100%, Brasa refused).
+    #[test]
+    fn a_short_all_in_over_our_raise_leaves_fold_and_call_on_every_menu() {
+        let cfg = HandConfig { num_players: 5, stack: 10_000, sb: 5, bb: 10 };
+        let mut h = Hand::new_with_stacks(&cfg, 3, fresh_deck(), &[980, 688, 1651, 1067, 2501]);
+        use PlayerAction::{CheckCall, Fold, RaiseTo};
+        // Four limps, our raise to 48 and four calls; on the flop a bet of 50, our raise to 390,
+        // the short all-in to 640, two folds and a call.
+        let line = [CheckCall, CheckCall, CheckCall, CheckCall, RaiseTo(48), CheckCall, CheckCall, CheckCall, CheckCall];
+        let flop = [RaiseTo(50), RaiseTo(390), RaiseTo(640), Fold, Fold, CheckCall];
+        for a in line.into_iter().chain(flop) {
+            h.apply(a);
+        }
+        assert_eq!((h.to_act(), h.to_call()), (0, 250));
+        for menu in [MenuShape::Pluribus, MenuShape::PluribusOverbet, MenuShape::Wide, MenuShape::BrasaPre] {
+            let a = abs().with_menu(menu);
+            assert_eq!(a.abstract_actions(&h), vec![AbsAction::Fold, AbsAction::CheckCall], "{menu:?}");
+        }
+    }
+
     /// A memo bound holds every memo to it, and a bucket forgotten when a memo starts over comes
     /// back as it was: the bounded abstraction buckets every card set as an unbounded one does.
     #[test]
