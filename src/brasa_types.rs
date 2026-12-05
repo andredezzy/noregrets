@@ -59,6 +59,12 @@ pub struct PreflopTypes {
     /// bands). Fit files with `jamcall`; false reads as before.
     #[serde(default)]
     pub allin_calls: bool,
+    /// Facing 3+ raises at a call of [`BIG_BB`] or more ([`PreflopTypes::reraised`]): the read's own tables
+    /// ([`PlayerType::facing_reraised`]) and a jam group of its own, the last of each depth band. Live, a player who
+    /// 3-bet and jams over a 4-bet does so with about its whole range, so the fit's jams there are any two cards (the
+    /// file's `jam_share` is 0 in that group). Fit files with `reraise`; false reads as before.
+    #[serde(default)]
+    pub reraise: bool,
     pub types: Vec<PlayerType>,
 }
 
@@ -87,6 +93,12 @@ pub struct PlayerType {
     /// a 2nd raise of 12 bb or more, Brasa's players continue 9-14 points less often against our bots' than others'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing_vs_bot: Option<[Vec<[(f64, f64); 2]>; 2]>,
+    /// With `reraise`, facing 3+ raises at a call of [`BIG_BB`] or more: by size bucket, then not invested / invested,
+    /// (raise, continue) thresholds; the `_vs_bot` twin for the bot's raises when the fit split them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_reraised: Option<Vec<[(f64, f64); 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_reraised_vs_bot: Option<Vec<[(f64, f64); 2]>>,
     /// By jam group (depth band x unraised, facing a raise): the chance of jamming any two cards.
     pub jam_any: Vec<f64>,
     /// By jam group: the share of the read's raises that are all in.
@@ -203,16 +215,26 @@ impl PreflopTypes {
         count
     }
 
+    /// With `reraise`: the spot faces 3+ raises at a call of [`BIG_BB`] or more (the call capped at the player's chips).
+    pub fn reraised(&self, s: &Spot) -> bool {
+        self.reraise && s.raises >= 3 && s.bet_bb.min(s.chips_bb) >= BIG_BB
+    }
+
     /// The jam group of a spot: its depth band, then unraised or facing a raise (with `jam_vs_bot`: facing another
-    /// player's raise or the bot's).
+    /// player's raise or the bot's; with `reraise`: last, facing 3+ raises at a 25 bb+ call).
     pub fn group(&self, s: &Spot) -> usize {
         let band = self.depths_bb.iter().filter(|&&d| s.chips_bb >= d).count();
-        let facing = match (s.raises > 0, self.jam_vs_bot && s.vs_bot) {
-            (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
+        let kinds = 2 + usize::from(self.jam_vs_bot) + usize::from(self.reraise);
+        let facing = if s.raises == 0 {
+            0
+        } else if self.reraised(s) {
+            kinds - 1
+        } else if self.jam_vs_bot && s.vs_bot {
+            2
+        } else {
+            1
         };
-        band * if self.jam_vs_bot { 3 } else { 2 } + facing
+        band * kinds + facing
     }
 
     /// Type `t`'s read at spot `s` for a hand of preflop rank `rank`: (fold, call, raise), each floored at 1e-12 as
@@ -226,8 +248,15 @@ impl PreflopTypes {
         } else {
             let call = s.bet_bb.min(s.chips_bb);
             let z = self.sizes_bb.iter().position(|&b| call < b).unwrap_or(self.sizes_bb.len());
-            let facing = ty.facing_vs_bot.as_ref().filter(|_| s.vs_bot).unwrap_or(&ty.facing);
-            let (r, c) = facing[(s.raises - 1).min(1)][z][usize::from(s.invested)];
+            let (r, c) = match (self.reraised(s), &ty.facing_reraised) {
+                (true, Some(f)) => {
+                    ty.facing_reraised_vs_bot.as_ref().filter(|_| s.vs_bot).unwrap_or(f)[z][usize::from(s.invested)]
+                }
+                _ => {
+                    let facing = ty.facing_vs_bot.as_ref().filter(|_| s.vs_bot).unwrap_or(&ty.facing);
+                    facing[(s.raises - 1).min(1)][z][usize::from(s.invested)]
+                }
+            };
             (r, Some(c), call >= BIG_BB)
         };
         let (at, sd, guess) =
@@ -690,6 +719,37 @@ mod tests {
         let others = pt.read(0, &spot(1, 30.0, false), 0.5);
         let bots = pt.read(0, &spot(1, 30.0, true), 0.5);
         assert!(bots[2] > others[2] + 0.3, "{bots:?} vs {others:?}");
+    }
+
+    /// With `reraise`, 3+ raises at a 25 bb+ call read their own tables and jam group; a jam there is any two cards.
+    #[test]
+    fn a_reraised_spot_reads_its_own_tables_and_jams_any_two() {
+        let facing = |x: f64| serde_json::json!([vec![[[x, x], [x, x]]; 6], vec![[[x, x], [x, x]]; 6]]);
+        let pt: PreflopTypes = serde_json::from_value(serde_json::json!({"sizes_bb": [3, 6, 12, 25, 50],
+            "depths_bb": [25, 60], "jam_ranks": [[0.1, 0.1], [0.9, 0.9]], "seat_share": [1.0], "reraise": true,
+            "types": [{"name": "t", "weight": 1.0, "noise": 1.0, "noise_25bb": 1.0, "call_any_25bb": 0.0,
+                       "option": 0.0, "unopened": [0.0, 0.0], "facing": facing(-1.0),
+                       "facing_reraised": vec![[[-20.0, 0.0], [-20.0, 0.0]]; 6],
+                       "jam_any": [0.0, 0.0, 0.2, 0.0, 0.0, 0.3, 0.0, 0.0, 0.4],
+                       "jam_share": [0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0]}]}))
+        .unwrap();
+        let spot = |raises: usize, bet_bb: f64, chips_bb: f64| Spot {
+            option: false, raises, bet_bb, chips_bb, invested: true, vs_bot: false, no_raise: false,
+        };
+        assert!(pt.reraised(&spot(3, 30.0, 40.0)) && pt.reraised(&spot(4, 60.0, 80.0)));
+        assert!(!pt.reraised(&spot(2, 30.0, 40.0)) && !pt.reraised(&spot(3, 20.0, 40.0)) && !pt.reraised(&spot(3, 30.0, 20.0)));
+        assert_eq!(pt.group(&spot(3, 30.0, 40.0)), 5);
+        assert_eq!(pt.group(&spot(2, 30.0, 40.0)), 4);
+        assert_eq!(pt.group(&spot(3, 20.0, 80.0)), 7);
+        assert_eq!(pt.group(&spot(3, 30.0, 80.0)), 8);
+        // its own table (raise -20: the read never raises; continue 0) and jam_share 0: the jam is J whatever the hand
+        let (strong, weak) = (pt.moves(0, &spot(3, 30.0, 40.0), 0.1), pt.moves(0, &spot(3, 30.0, 40.0), 0.9));
+        assert!((strong[3] - 0.3).abs() < 1e-12 && (weak[3] - 0.3).abs() < 1e-12, "{strong:?} {weak:?}");
+        assert!(strong[2] < 1e-9 && strong[1] > weak[1], "{strong:?} {weak:?}");
+        // two raises at the same call read the shared table (thresholds -1)
+        let two = pt.read(0, &spot(2, 30.0, 40.0), 0.1);
+        let three = pt.read(0, &spot(3, 30.0, 40.0), 0.1);
+        assert!(two[2] > 0.5 && three[2] < 1e-9, "{two:?} {three:?}");
     }
 
     /// A never-seen player's prior is the types' weights; a known one's weighs its history by tau.
