@@ -54,6 +54,11 @@ pub struct PreflopTypes {
     /// player's raise, facing the bot's), not two. Brasa's players respect our bots' re-raises.
     #[serde(default)]
     pub jam_vs_bot: bool,
+    /// With no legal raise ([`Spot::no_raise`]: none is legal, or every other seat folded or is all in), a player can only
+    /// call or fold: a covering player there acts as one who can't cover (its continue is the read's call and raise
+    /// bands). Fit files with `jamcall`; false reads as before.
+    #[serde(default)]
+    pub allin_calls: bool,
     pub types: Vec<PlayerType>,
 }
 
@@ -105,6 +110,8 @@ pub struct Spot {
     pub invested: bool,
     /// The raise faced is the bot's (`bot` in [`Spot::of`]).
     pub vs_bot: bool,
+    /// Facing a raise, no raise is possible: none is legal, or every other seat has folded or is all in.
+    pub no_raise: bool,
 }
 
 impl Spot {
@@ -119,6 +126,10 @@ impl Spot {
             chips_bb: f64::from(h.stack(p) + h.hand_commit(p)) / bb,
             invested: h.invested_preflop(p),
             vs_bot: raises > 0 && bot.is_some() && h.aggressor() == bot,
+            // facing a raise, no legal raise (a short all-in didn't reopen it, or the bet can't be covered) or no one left
+            // who could answer one: every other seat folded or all in
+            no_raise: raises > 0
+                && (h.raise_bounds().is_none() || (0..h.num_players()).all(|q| q == p || h.folded(q) || h.stack(q) == 0)),
         }
     }
 
@@ -241,18 +252,24 @@ impl PreflopTypes {
             let jams = ndtr((th[g] - rank.ln()) / ty.noise);
             let rest = (1.0 - j) * (1.0 - jams);
             let jam = j + (1.0 - j) * jams;
-            return if s.covers() {
+            return if self.covers(s) {
                 [rest * p[0], rest * p[1], rest * p[2], jam]
             } else {
                 [rest * p[0], jam + rest * (p[1] + p[2]), 0.0, 0.0]
             };
         }
         let all_in = ty.jam_share.as_ref().map_or(0.0, |m| m[g]);
-        if s.covers() {
+        if self.covers(s) {
             [(1.0 - j) * p[0], (1.0 - j) * p[1], (1.0 - j) * (1.0 - all_in) * p[2], j + (1.0 - j) * all_in * p[2]]
         } else {
             [(1.0 - j) * p[0], j + (1.0 - j) * (p[1] + p[2]), 0.0, 0.0]
         }
+    }
+
+    /// Whether the player at `s` can put in a raise as the fit reads it: [`Spot::covers`], and with `allin_calls` not
+    /// when no raise is possible ([`Spot::no_raise`]).
+    pub fn covers(&self, s: &Spot) -> bool {
+        s.covers() && !(self.allin_calls && s.no_raise)
     }
 
     /// The type prior of a known player: `history` holds, per type, the summed log chance of the player's actions in
@@ -369,7 +386,11 @@ impl SeatBelief {
     /// that move. `bot` is the seat the model plays against (the hero whose opponents these are).
     pub fn observe(&mut self, pt: &PreflopTypes, h: &Hand, a: PlayerAction, bot: Option<usize>) {
         let s = Spot::of(h, h.to_act(), bot);
-        let k = move_of(h, a);
+        // with `allin_calls`, any continue with no legal raise is the non-covering continue (move 1)
+        let k = match move_of(h, a) {
+            k if k >= 2 && !pt.covers(&s) => 1,
+            k => k,
+        };
         for (t, w) in self.weight.iter_mut().enumerate() {
             for (c, x) in w.iter_mut().enumerate() {
                 *x *= pt.moves(t, &s, pt.jam_ranks[c].0)[k];
@@ -429,6 +450,24 @@ mod tests {
         Hand::new_with_stacks(&cfg, button, deck, stacks)
     }
 
+
+    /// A covering player facing an all-in with every other seat folded or all in has no raise to make; one more seat
+    /// still holding chips keeps a raise possible.
+    #[test]
+    fn a_jam_no_one_can_answer_leaves_no_raise() {
+        let mut h = hand(&[1000, 200, 1000], 0, 5, 10);
+        h.apply(PlayerAction::Fold);
+        h.apply(PlayerAction::RaiseTo(200));
+        assert_eq!(h.to_act(), 2);
+        let s = Spot::of(&h, 2, None);
+        assert!(s.covers() && s.no_raise);
+        let mut h = hand(&[1000, 200, 1000], 0, 5, 10);
+        h.apply(PlayerAction::CheckCall);
+        h.apply(PlayerAction::RaiseTo(200));
+        assert_eq!(h.to_act(), 2);
+        assert!(!Spot::of(&h, 2, None).no_raise);
+    }
+
     /// The engine's chance of each move matches the fit's (golden21.py, jamcheck21.py's formulas) at every preflop
     /// decision of the allin lane's shown spots, for every type and 12 hand classes. Run with M21_MODEL and
     /// M21_GOLDEN (golden21.py's output for the same type file): cargo test --lib golden -- --ignored
@@ -469,6 +508,9 @@ mod tests {
             let f = &g["features"];
             if let Some(vb) = f["vs_bot"].as_bool() {
                 assert_eq!(s.vs_bot, vb, "{line}");
+            }
+            if let Some(nr) = f["no_raise"].as_bool() {
+                assert_eq!(s.no_raise, nr, "{line}");
             }
             assert_eq!(s.option, f["option"].as_bool().unwrap(), "{line}");
             assert_eq!(s.raises, f["raises"].as_u64().unwrap() as usize, "{line}");
@@ -638,7 +680,7 @@ mod tests {
                        "jam_any": vec![0.0; 9]}]}))
         .unwrap();
         let spot = |raises: usize, chips_bb: f64, vs_bot: bool| Spot {
-            option: false, raises, bet_bb: 3.0, chips_bb, invested: false, vs_bot,
+            option: false, raises, bet_bb: 3.0, chips_bb, invested: false, vs_bot, no_raise: false,
         };
         assert_eq!(pt.group(&spot(0, 30.0, false)), 3);
         assert_eq!(pt.group(&spot(1, 30.0, false)), 4);
