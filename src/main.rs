@@ -502,6 +502,42 @@ enum Cmd {
         #[arg(long)]
         out: String,
     },
+    /// Converts an NRSTRAT1 blueprint into NRSTRAT2-Flat16B-f32 (~2.007 GiB on r3-s3, bit-identical).
+    CompactV2 {
+        #[arg(long)]
+        blueprint: String,
+        #[arg(long)]
+        out: String,
+        /// Immediately run exhaustive bit-exact verification + absent-key probes after writing.
+        #[arg(long)]
+        verify: bool,
+        /// Random absent-key probes when --verify is set.
+        #[arg(long, default_value_t = 1_000_000)]
+        absent_probes: usize,
+        /// RNG seed for random absent-key probes.
+        #[arg(long, default_value_t = 0x5EED_2026)]
+        seed: u64,
+        /// Skip mlock() check during --verify (e.g. under tight ulimit -l).
+        #[arg(long)]
+        no_mlock: bool,
+    },
+    /// Exhaustively verifies an NRSTRAT2-Flat16B-f32 file against its NRSTRAT1 source (exact
+    /// `to_bits()` equality on every infoset + random absent-key probes + mlock & read-only checks).
+    VerifyV2 {
+        #[arg(long)]
+        v1: String,
+        #[arg(long)]
+        v2: String,
+        /// Random absent-key probes asserting None (0 false hits).
+        #[arg(long, default_value_t = 1_000_000)]
+        absent_probes: usize,
+        /// RNG seed for random absent-key probes.
+        #[arg(long, default_value_t = 0x5EED_2026)]
+        seed: u64,
+        /// Skip mlock() check (e.g. under tight ulimit -l).
+        #[arg(long)]
+        no_mlock: bool,
+    },
     /// Print blueprint statistics.
     Inspect {
         #[arg(long, default_value = "blueprint.bin")]
@@ -1336,6 +1372,82 @@ fn main() {
             println!("{out}: {} infosets, mapped in place", bp.strategies.len());
         }
 
+        Cmd::CompactV2 {
+            blueprint,
+            out,
+            verify,
+            absent_probes,
+            seed,
+            no_mlock,
+        } => {
+            let t0 = std::time::Instant::now();
+            let bp = Blueprint::load(&blueprint).unwrap_or_else(|e| die(&format!("cannot load {blueprint}: {e}")));
+            if bp.strategies.is_v2() {
+                die(&format!("{blueprint} is already NRSTRAT2; source must be NRSTRAT1"));
+            }
+            let stats = bp
+                .save_mapped_v2(&out)
+                .unwrap_or_else(|e| die(&format!("cannot write NRSTRAT2 {out}: {e}")));
+            let mib = stats.total_bytes as f64 / (1024.0 * 1024.0);
+            let gib = mib / 1024.0;
+            println!(
+                "NRSTRAT2-Flat16B-f32 wrote {out} in {:.2}s ({} bytes = {:.2} MiB = {:.4} GiB)",
+                t0.elapsed().as_secs_f64(),
+                stats.total_bytes,
+                mib,
+                gib
+            );
+            println!(
+                "  heads: n_pf_heads={} n_post_heads={} total={}",
+                stats.n_pf_heads,
+                stats.n_post_heads,
+                stats.n_pf_heads + stats.n_post_heads
+            );
+            println!(
+                "  infosets: n_pf_infosets={} n_post_infosets={} n_infosets={}",
+                stats.n_pf_infosets, stats.n_post_infosets, stats.n_infosets
+            );
+            println!(
+                "  preflop: uniform={} pure={} mixed={} pf_vals={} pf_index={} pf_max_psl={}",
+                stats.pf_uniform,
+                stats.pf_pure,
+                stats.pf_mixed,
+                stats.pf_vals_len,
+                stats.pf_index_len,
+                stats.pf_max_psl
+            );
+            println!(
+                "  postflop: uniform={} pure={} mixed={} post_vals={} post_slots={} max_psl={}",
+                stats.post_uniform,
+                stats.post_pure,
+                stats.post_mixed,
+                stats.post_vals_len,
+                stats.post_slots_len,
+                stats.max_psl
+            );
+            println!(
+                "  safety: collisions={} bounds_violations={}",
+                stats.collisions, stats.bounds_violations
+            );
+            if verify {
+                run_verify_v2(&bp, &out, absent_probes, seed, no_mlock);
+            }
+        }
+
+        Cmd::VerifyV2 {
+            v1,
+            v2,
+            absent_probes,
+            seed,
+            no_mlock,
+        } => {
+            let bp1 = Blueprint::load(&v1).unwrap_or_else(|e| die(&format!("cannot load {v1}: {e}")));
+            if bp1.strategies.is_v2() {
+                die(&format!("{v1} is NRSTRAT2; --v1 must be NRSTRAT1"));
+            }
+            run_verify_v2(&bp1, &v2, absent_probes, seed, no_mlock);
+        }
+
         Cmd::Inspect { blueprint } => {
             let bp = Blueprint::load(&blueprint)
                 .unwrap_or_else(|e| die(&format!("cannot load {blueprint}: {e}")));
@@ -1343,18 +1455,24 @@ fn main() {
             println!("  trained iterations: {}", bp.iterations);
             println!("  players: {}", bp.num_players);
             println!("  infosets: {}", bp.strategies.len());
-            // Street distribution: count separator tokens after the 2 bucket bytes.
-            let mut by_street = [0u64; 4];
-            for k in bp.strategies.keys() {
-                let seps = k[2..]
-                    .iter()
-                    .filter(|&&t| t == pluribus::abstraction::TOKEN_STREET_SEP)
-                    .count()
-                    .min(3);
-                by_street[seps] += 1;
-            }
-            for (i, name) in ["preflop", "flop", "turn", "river"].iter().enumerate() {
-                println!("  {name}: {}", by_street[i]);
+            if let Some(info) = bp.strategies.nrstrat2_info() {
+                println!("  format: NRSTRAT2-Flat16B-f32 (read-only)");
+                println!("  preflop: {} infosets ({} heads, pf_max_psl={})", info.pf_infosets, info.pf_heads, info.pf_max_psl);
+                println!("  postflop: {} infosets ({} slots, max_psl={})", info.post_infosets, info.post_slots_len, info.max_psl);
+            } else {
+                // Street distribution: count separator tokens after the 2 bucket bytes.
+                let mut by_street = [0u64; 4];
+                for k in bp.strategies.keys() {
+                    let seps = k[2..]
+                        .iter()
+                        .filter(|&&t| t == pluribus::abstraction::TOKEN_STREET_SEP)
+                        .count()
+                        .min(3);
+                    by_street[seps] += 1;
+                }
+                for (i, name) in ["preflop", "flop", "turn", "river"].iter().enumerate() {
+                    println!("  {name}: {}", by_street[i]);
+                }
             }
         }
 
@@ -1473,6 +1591,102 @@ fn load_policy_strat(path: &str, strat_prev: Option<&str>) -> Policy {
         abs = abs.with_strat(load_strat_ctx(prev));
     }
     Policy::new(bp, Arc::new(abs))
+}
+
+fn run_verify_v2(bp1: &Blueprint, v2_path: &str, absent_probes: usize, seed: u64, no_mlock: bool) {
+    let bp2 = Blueprint::load(v2_path).unwrap_or_else(|e| die(&format!("cannot load {v2_path}: {e}")));
+    if !bp2.strategies.is_v2() {
+        die(&format!("{v2_path} is not an NRSTRAT2 file"));
+    }
+    let info = bp2.strategies.nrstrat2_info().expect("v2 info");
+    if bp1.iterations != bp2.iterations
+        || bp1.num_players != bp2.num_players
+        || bp1.abs_cfg.postflop_buckets != bp2.abs_cfg.postflop_buckets
+        || bp1.abs_cfg.menu != bp2.abs_cfg.menu
+        || bp1.abs_cfg.equity_rollouts != bp2.abs_cfg.equity_rollouts
+        || bp1.abs_cfg.dist_runouts != bp2.abs_cfg.dist_runouts
+        || bp1.abs_cfg.runout_rollouts != bp2.abs_cfg.runout_rollouts
+        || bp1.abs_cfg.cache_cap != bp2.abs_cfg.cache_cap
+        || bp1.centroids != bp2.centroids
+    {
+        die("metadata mismatch between NRSTRAT1 and NRSTRAT2 tails");
+    }
+
+    if !no_mlock {
+        let t_lock = std::time::Instant::now();
+        match bp2.strategies.lock_in_ram() {
+            Ok(true) => println!(
+                "mlock: OK (locked {v2_path} in RAM in {} ms)",
+                t_lock.elapsed().as_millis()
+            ),
+            Ok(false) => die("mlock returned false for mapped NRSTRAT2 file"),
+            Err(e) => die(&format!("mlock failed for {v2_path}: {e}")),
+        }
+    }
+
+    // Verify read-only safety guards panic as required.
+    let ro_checks: [(&str, bool); 5] = [
+        (
+            "iter()",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = bp2.strategies.iter().next();
+            }))
+            .is_err(),
+        ),
+        (
+            "Serialize",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = bincode::serialize(&bp2.strategies);
+            }))
+            .is_err(),
+        ),
+        (
+            "PartialEq",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = bp2.strategies == bp1.strategies;
+            }))
+            .is_err(),
+        ),
+        (
+            "insert()",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut c = bp2.strategies.clone();
+                c.insert(&pluribus::cfr::make_key(0, &[1]), &[0.5, 0.5]);
+            }))
+            .is_err(),
+        ),
+        (
+            "freeze()",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut c = bp2.strategies.clone();
+                c.freeze();
+            }))
+            .is_err(),
+        ),
+    ];
+    for (op, panicked) in ro_checks {
+        if !panicked {
+            die(&format!("read-only guard FAILED: {op} did not panic on NRSTRAT2"));
+        }
+    }
+    println!("read-only guards: PASS (iter, Serialize, PartialEq, insert, freeze all panicked)");
+
+    let rep = bp1
+        .strategies
+        .verify_v2_exhaustive(&bp2.strategies, absent_probes, seed)
+        .unwrap_or_else(|e| die(&format!("verify-v2 FAILED: {e}")));
+    println!(
+        "verify-v2 PASS in {:.2}s: {}/{} infosets exact to_bits() (mismatches={}, get_split_checked={}, absent_probed={}, false_hits={}, max_psl={}, pf_max_psl={})",
+        rep.elapsed_secs,
+        rep.checked_infosets,
+        rep.total_infosets,
+        rep.mismatches,
+        rep.split_checked,
+        rep.absent_probed,
+        rep.false_hits,
+        info.max_psl,
+        info.pf_max_psl
+    );
 }
 
 fn die(msg: &str) -> ! {

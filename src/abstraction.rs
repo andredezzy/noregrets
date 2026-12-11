@@ -777,42 +777,46 @@ impl Abstraction {
         }
         let b5 = [board[0], board[1], board[2], board[3], board[4]];
         let nb = self.cfg.postflop_buckets;
-        let memo = LAST.with(|l| {
-            l.borrow()
+        // Fast path: index directly inside LAST.with(...) — ZERO Arc::clone atomic refcount ping-pong!
+        if let Some(bucket) = LAST.with(|l| {
+            let borrow = l.borrow();
+            borrow
                 .as_ref()
                 .filter(|(b, n, _, _)| *b == b5 && *n == nb)
-                .map(|(_, _, p, t)| (*p, t.clone()))
-        });
-        let (perm, table) = match memo {
-            Some(hit) => hit,
+                .map(|(_, _, perm, table)| {
+                    let c0 = (hole[0] & !3) | perm[(hole[0] & 3) as usize];
+                    let c1 = (hole[1] & !3) | perm[(hole[1] & 3) as usize];
+                    table[crate::search::combo_index(c0, c1)]
+                })
+        }) {
+            return bucket;
+        }
+        let (bkey, perm) = canonical_board(board);
+        let table = match self.river_boards.get(&bkey) {
+            Some(t) => t.clone(),
             None => {
-                let (bkey, perm) = canonical_board(board);
-                let table = match self.river_boards.get(&bkey) {
-                    Some(t) => t.clone(),
-                    None => {
-                        let full = self
-                            .memo_bound
-                            .is_some_and(|bound| self.river_boards.len() >= bound.river_boards);
-                        if full {
-                            self.river_boards.clear();
-                        }
-                        self.river_boards
-                            .entry(bkey)
-                            .or_insert_with(|| {
-                                std::sync::Arc::new(build_river_table(
-                                    &apply_perm(board, &perm),
-                                    self.cfg.postflop_buckets,
-                                ))
-                            })
-                            .clone()
-                    }
-                };
-                LAST.with(|l| *l.borrow_mut() = Some((b5, nb, perm, table.clone())));
-                (perm, table)
+                let full = self
+                    .memo_bound
+                    .is_some_and(|bound| self.river_boards.len() >= bound.river_boards);
+                if full {
+                    self.river_boards.clear();
+                }
+                self.river_boards
+                    .entry(bkey)
+                    .or_insert_with(|| {
+                        std::sync::Arc::new(build_river_table(
+                            &apply_perm(board, &perm),
+                            self.cfg.postflop_buckets,
+                        ))
+                    })
+                    .clone()
             }
         };
-        let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
-        table[crate::search::combo_index(map(hole[0]), map(hole[1]))]
+        let c0 = (hole[0] & !3) | perm[(hole[0] & 3) as usize];
+        let c1 = (hole[1] & !3) | perm[(hole[1] & 3) as usize];
+        let out = table[crate::search::combo_index(c0, c1)];
+        LAST.with(|l| *l.borrow_mut() = Some((b5, nb, perm, table)));
+        out
     }
 
     #[allow(dead_code)]
@@ -949,18 +953,17 @@ impl BucketTable {
     }
 }
 
-/// Exact cache key: up to 7 cards, sorted, 6 bits each, plus board length.
+/// Exact cache key: up to 7 cards, sorted, 6 bits each, plus board length (zero heap alloc).
+#[inline]
 fn pack_cards_key(hole: [Card; 2], board: &[Card]) -> u64 {
     let mut cards = [0u8; 7];
     cards[0] = hole[0].min(hole[1]);
     cards[1] = hole[0].max(hole[1]);
-    let mut b: Vec<Card> = board.to_vec();
-    b.sort_unstable();
-    for (i, &c) in b.iter().enumerate() {
-        cards[2 + i] = c;
-    }
-    let mut key = board.len() as u64;
-    for &c in cards.iter().take(2 + board.len()) {
+    let blen = board.len();
+    cards[2..2 + blen].copy_from_slice(board);
+    cards[2..2 + blen].sort_unstable();
+    let mut key = blen as u64;
+    for &c in cards.iter().take(2 + blen) {
         key = (key << 6) | c as u64;
     }
     key

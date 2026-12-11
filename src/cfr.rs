@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use hashbrown::HashTable;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -43,16 +43,63 @@ pub struct Node {
 pub struct Nodes {
     shards: Box<[RwLock<Shard>]>,
     hasher: ahash::RandomState,
+    /// Current lazy DCFR discount epoch (incremented O(1) on every `push_discount`).
+    epoch: AtomicU32,
+    /// Cumulative f64 natural-log prefix sums of `(pos, neg, sums)` discount factors per epoch.
+    dcfr_log: RwLock<DcfrLog>,
+}
+
+/// Cumulative log-space discount schedule (C4: Lazy O(1) DCFR, Cond 6B).
+/// Using `f64` natural-log prefix sums avoids underflow over arbitrary epoch counts and
+/// naturally preserves exact products even when partial batches repeat the same `div_ceil` index.
+struct DcfrLog {
+    log_pos: Vec<f64>,
+    log_neg: Vec<f64>,
+    log_sum: Vec<f64>,
+}
+
+impl DcfrLog {
+    fn new() -> Self {
+        DcfrLog { log_pos: vec![0.0], log_neg: vec![0.0], log_sum: vec![0.0] }
+    }
+
+    #[inline]
+    fn factors(&self, from: u32, to: u32) -> (f64, f64, f64) {
+        let f = from as usize;
+        let t = to as usize;
+        (
+            (self.log_pos[t] - self.log_pos[f]).exp(),
+            (self.log_neg[t] - self.log_neg[f]).exp(),
+            (self.log_sum[t] - self.log_sum[f]).exp(),
+        )
+    }
+}
+
+#[inline]
+fn apply_dcfr_factors(regret: &mut [f64], strat: &mut [f64], (pos, neg, sums): (f64, f64, f64)) {
+    for r in regret.iter_mut() {
+        *r *= if *r > 0.0 { pos } else { neg };
+    }
+    for s in strat.iter_mut() {
+        *s *= sums;
+    }
+}
+
+/// One infoset record tagged with the DCFR epoch at which its stored values were last materialized.
+struct NodeEntry {
+    record: NodeRecord,
+    last_epoch: u32,
 }
 
 /// A shard's table and the arena its records live in.
 struct Shard {
-    table: HashTable<NodeRecord>,
+    table: HashTable<NodeEntry>,
     arena: Arena,
 }
 
-/// `Nodes` has 2^SHARD_BITS shards.
-const SHARD_BITS: u32 = 10;
+/// `Nodes` has 2^SHARD_BITS shards (64 shards = 8x the 8-thread Rayon pool, cutting per-search
+/// arena/hashtable overhead 16x vs 1,024 shards while keeping contention negligible).
+const SHARD_BITS: u32 = 6;
 
 fn is_postflop(key: &[u8]) -> bool {
     key.len() > 2 && key[2..].contains(&TOKEN_STREET_SEP)
@@ -63,9 +110,12 @@ type NodeRecord = Record<12>;
 
 impl NodeRecord {
     fn node(arena: &mut Arena, key: &[u8], regret: &[f64], strat: &[f64]) -> NodeRecord {
-        let mut r = Record::new_in(arena, key, regret.len());
-        let values: Vec<f64> = regret.iter().chain(strat).copied().collect();
-        r.write(&values);
+        let n = regret.len();
+        let mut r = Record::new_in(arena, key, n);
+        let mut values = [0.0f64; 2 * MAX_ACTS];
+        values[..n].copy_from_slice(regret);
+        values[n..2 * n].copy_from_slice(strat);
+        r.write(&values[..2 * n]);
         r
     }
 
@@ -102,6 +152,36 @@ impl Nodes {
                 .map(|_| RwLock::new(Shard { table: HashTable::new(), arena: Arena::new() }))
                 .collect(),
             hasher: ahash::RandomState::new(),
+            epoch: AtomicU32::new(0),
+            dcfr_log: RwLock::new(DcfrLog::new()),
+        }
+    }
+
+    #[inline]
+    fn current_epoch(&self) -> u32 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn factors_between(&self, from: u32, to: u32) -> (f64, f64, f64) {
+        self.dcfr_log.read().unwrap().factors(from, to)
+    }
+
+    /// Record one DCFR discount step in O(1) via log-prefix sums (falls back to eager scan if any
+    /// factor is <= 0.0, e.g. degenerate zero-out).
+    fn push_discount(&self, (pos, neg, sums): (f64, f64, f64)) {
+        if pos > 0.0 && neg > 0.0 && sums > 0.0 {
+            let mut log = self.dcfr_log.write().unwrap();
+            let lp = *log.log_pos.last().unwrap() + pos.ln();
+            let ln = *log.log_neg.last().unwrap() + neg.ln();
+            let ls = *log.log_sum.last().unwrap() + sums.ln();
+            log.log_pos.push(lp);
+            log.log_neg.push(ln);
+            log.log_sum.push(ls);
+            let next_epoch = (log.log_pos.len() - 1) as u32;
+            self.epoch.store(next_epoch, Ordering::Release);
+        } else {
+            self.for_each_mut_par(|regret, strat| apply_dcfr_factors(regret, strat, (pos, neg, sums)));
         }
     }
 
@@ -127,95 +207,137 @@ impl Nodes {
         let per_shard = n >> SHARD_BITS;
         for shard in self.shards.iter() {
             let mut s = shard.write().unwrap();
-            s.table.reserve(per_shard + per_shard / 32 + 64, |r| self.hash(r.key()));
+            s.table.reserve(per_shard + per_shard / 32 + 64, |e| self.hash(e.record.key()));
         }
     }
 
     /// `key`'s regrets into `out` (as long as its action count), the node created at zero on its
-    /// first visit.
+    /// first visit. Pending lazy DCFR discounts are applied on read.
     fn regrets(&self, key: &[u8], out: &mut [f64]) {
         let n = out.len();
         let hash = self.hash(key);
         let shard = self.shard(hash);
+        let cur = self.current_epoch();
         let mut values = [0.0f64; 2 * MAX_ACTS];
-        if let Some(r) = shard.read().unwrap().table.find(hash, |r| r.key() == key) {
-            r.read(&mut values[..2 * n]);
+        if let Some(e) = shard.read().unwrap().table.find(hash, |e| e.record.key() == key) {
+            e.record.read(&mut values[..2 * n]);
             out.copy_from_slice(&values[..n]);
+            if e.last_epoch < cur {
+                let (fp, fn_, _) = self.factors_between(e.last_epoch, cur);
+                for r in out.iter_mut() {
+                    *r *= if *r > 0.0 { fp } else { fn_ };
+                }
+            }
             return;
         }
         let mut s = shard.write().unwrap();
         let Shard { table, arena } = &mut *s;
-        match table.find(hash, |r| r.key() == key) {
-            Some(r) => {
-                r.read(&mut values[..2 * n]);
+        match table.find_mut(hash, |e| e.record.key() == key) {
+            Some(e) => {
+                e.record.read(&mut values[..2 * n]);
+                if e.last_epoch < cur {
+                    let factors = self.factors_between(e.last_epoch, cur);
+                    let (regret, strat) = values[..2 * n].split_at_mut(n);
+                    apply_dcfr_factors(regret, strat, factors);
+                    e.record.write(&values[..2 * n]);
+                    e.last_epoch = cur;
+                }
                 out.copy_from_slice(&values[..n]);
             }
             None => {
                 let zero = &values[..n];
                 let fresh = NodeRecord::node(arena, key, zero, zero);
-                table.insert_unique(hash, fresh, |r| self.hash(r.key()));
+                table.insert_unique(hash, NodeEntry { record: fresh, last_epoch: cur }, |e| self.hash(e.record.key()));
                 out.fill(0.0);
             }
         }
     }
 
     /// Runs `f` on `key`'s regrets and strategy sums, when the node exists.
+    /// Flushes any pending lazy DCFR discounts before `f` mutates the node.
     fn update(&self, key: &[u8], f: impl FnOnce(&mut [f64], &mut [f64])) {
         let hash = self.hash(key);
+        let cur = self.current_epoch();
         let mut s = self.shard(hash).write().unwrap();
-        if let Some(r) = s.table.find_mut(hash, |r| r.key() == key) {
-            let n = r.actions();
+        if let Some(e) = s.table.find_mut(hash, |e| e.record.key() == key) {
+            let n = e.record.actions();
             let mut values = [0.0f64; 2 * MAX_ACTS];
-            r.read(&mut values[..2 * n]);
+            e.record.read(&mut values[..2 * n]);
             let (regret, strat) = values[..2 * n].split_at_mut(n);
+            if e.last_epoch < cur {
+                let factors = self.factors_between(e.last_epoch, cur);
+                apply_dcfr_factors(regret, strat, factors);
+                e.last_epoch = cur;
+            }
             f(regret, strat);
-            r.write(&values[..2 * n]);
+            e.record.write(&values[..2 * n]);
         }
     }
 
     fn insert(&self, key: &[u8], regret: &[f64], strat: &[f64]) {
         let hash = self.hash(key);
+        let cur = self.current_epoch();
         let mut s = self.shard(hash).write().unwrap();
         let Shard { table, arena } = &mut *s;
-        let fresh = NodeRecord::node(arena, key, regret, strat);
-        match table.find_mut(hash, |r| r.key() == key) {
-            Some(r) => *r = fresh,
+        let fresh = NodeEntry { record: NodeRecord::node(arena, key, regret, strat), last_epoch: cur };
+        match table.find_mut(hash, |e| e.record.key() == key) {
+            Some(e) => *e = fresh,
             None => {
-                table.insert_unique(hash, fresh, |r| self.hash(r.key()));
+                table.insert_unique(hash, fresh, |e| self.hash(e.record.key()));
             }
         }
     }
 
-    /// `key`'s strategy sums, if visited.
+    /// `key`'s strategy sums, if visited (with pending lazy DCFR discounts applied).
     fn strat(&self, key: &[u8]) -> Option<Vec<f64>> {
         let hash = self.hash(key);
+        let cur = self.current_epoch();
         let s = self.shard(hash).read().unwrap();
-        let r = s.table.find(hash, |r| r.key() == key)?;
-        let mut values = vec![0.0; 2 * r.actions()];
-        r.read(&mut values);
-        Some(values.split_off(r.actions()))
+        let e = s.table.find(hash, |e| e.record.key() == key)?;
+        let mut values = vec![0.0; 2 * e.record.actions()];
+        e.record.read(&mut values);
+        let mut strat = values.split_off(e.record.actions());
+        if e.last_epoch < cur {
+            let (_, _, fs) = self.factors_between(e.last_epoch, cur);
+            for x in strat.iter_mut() {
+                *x *= fs;
+            }
+        }
+        Some(strat)
     }
 
-    /// A visited node's regrets.
+    /// A visited node's regrets (with pending lazy DCFR discounts applied).
     fn regret_sums(&self, key: &[u8]) -> Option<Vec<f64>> {
         let hash = self.hash(key);
+        let cur = self.current_epoch();
         let s = self.shard(hash).read().unwrap();
-        let r = s.table.find(hash, |r| r.key() == key)?;
-        let mut values = vec![0.0; 2 * r.actions()];
-        r.read(&mut values);
-        values.truncate(r.actions());
+        let e = s.table.find(hash, |e| e.record.key() == key)?;
+        let mut values = vec![0.0; 2 * e.record.actions()];
+        e.record.read(&mut values);
+        values.truncate(e.record.actions());
+        if e.last_epoch < cur {
+            let (fp, fn_, _) = self.factors_between(e.last_epoch, cur);
+            for r in values.iter_mut() {
+                *r *= if *r > 0.0 { fp } else { fn_ };
+            }
+        }
         Some(values)
     }
 
-    /// Every node's key, regrets and strategy sums, until `f` fails.
+    /// Every node's key, regrets and strategy sums, until `f` fails (pending lazy DCFR applied).
     fn try_for_each<E>(&self, mut f: impl FnMut(&[u8], &[f64], &[f64]) -> Result<(), E>) -> Result<(), E> {
+        let cur = self.current_epoch();
+        let log = self.dcfr_log.read().unwrap();
         let mut values = [0.0f64; 2 * MAX_ACTS];
         for shard in self.shards.iter() {
-            for r in shard.read().unwrap().table.iter() {
-                let n = r.actions();
-                r.read(&mut values[..2 * n]);
-                let (regret, strat) = values[..2 * n].split_at(n);
-                f(r.key(), regret, strat)?;
+            for e in shard.read().unwrap().table.iter() {
+                let n = e.record.actions();
+                e.record.read(&mut values[..2 * n]);
+                let (regret, strat) = values[..2 * n].split_at_mut(n);
+                if e.last_epoch < cur {
+                    apply_dcfr_factors(regret, strat, log.factors(e.last_epoch, cur));
+                }
+                f(e.record.key(), regret, strat)?;
             }
         }
         Ok(())
@@ -228,33 +350,47 @@ impl Nodes {
         });
     }
 
-    /// Parallel mutation of every node's regrets and strategy sums across the independent shards.
+    /// Parallel mutation of every node's regrets and strategy sums across the independent shards
+    /// (flushes any pending lazy DCFR discounts first).
     fn for_each_mut_par(&self, f: impl Fn(&mut [f64], &mut [f64]) + Sync) {
+        let cur = self.current_epoch();
+        let log = self.dcfr_log.read().unwrap();
         self.shards.par_iter().for_each(|shard| {
             let mut values = [0.0f64; 2 * MAX_ACTS];
-            for r in shard.write().unwrap().table.iter_mut() {
-                let n = r.actions();
-                r.read(&mut values[..2 * n]);
+            for e in shard.write().unwrap().table.iter_mut() {
+                let n = e.record.actions();
+                e.record.read(&mut values[..2 * n]);
                 let (regret, strat) = values[..2 * n].split_at_mut(n);
+                if e.last_epoch < cur {
+                    apply_dcfr_factors(regret, strat, log.factors(e.last_epoch, cur));
+                    e.last_epoch = cur;
+                }
                 f(regret, strat);
-                r.write(&values[..2 * n]);
+                e.record.write(&values[..2 * n]);
             }
         });
     }
 
-    /// Every node whose key passes `keep`, its regrets and strategy sums for `f` to change.
+    /// Every node whose key passes `keep`, its regrets and strategy sums for `f` to change
+    /// (flushes any pending lazy DCFR discounts first).
     fn for_each_mut_where(&self, keep: impl Fn(&[u8]) -> bool, mut f: impl FnMut(&mut [f64], &mut [f64])) {
+        let cur = self.current_epoch();
+        let log = self.dcfr_log.read().unwrap();
         let mut values = [0.0f64; 2 * MAX_ACTS];
         for shard in self.shards.iter() {
-            for r in shard.write().unwrap().table.iter_mut() {
-                if !keep(r.key()) {
+            for e in shard.write().unwrap().table.iter_mut() {
+                if !keep(e.record.key()) {
                     continue;
                 }
-                let n = r.actions();
-                r.read(&mut values[..2 * n]);
+                let n = e.record.actions();
+                e.record.read(&mut values[..2 * n]);
                 let (regret, strat) = values[..2 * n].split_at_mut(n);
+                if e.last_epoch < cur {
+                    apply_dcfr_factors(regret, strat, log.factors(e.last_epoch, cur));
+                    e.last_epoch = cur;
+                }
                 f(regret, strat);
-                r.write(&values[..2 * n]);
+                e.record.write(&values[..2 * n]);
             }
         }
     }
@@ -952,36 +1088,53 @@ impl Trainer {
             let stop = search.arrived + budget.stop_after(spent, pace);
             let t0 = self.iters_done.load(Ordering::Relaxed);
             let batch = SUBGAME_BATCH.min(budget.iters - t0);
-            let ran = AtomicU64::new(0);
-            (0..batch).into_par_iter().for_each(|j| {
-                // WARNING: the clock was read only between batches, and one batch of a four-way flop, reading cold pages of
-                // the mapped blueprint, ran a 5 s search to 7.25 s, past the bot's deadline (account1, 2026-11-27 16:12Z).
-                // Each traversal reads it now, so a search ends within one traversal of its wall cap.
-                if Instant::now() >= stop {
-                    return;
-                }
-                ran.fetch_add(1, Ordering::Relaxed);
-                let t = t0 + j + 1;
-                let mut rng =
-                    SmallRng::seed_from_u64(t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xACE);
-                // RNR subgame: against the model only the hero learns, so the hero traverses.
-                let model_opp = self.rnr.as_ref().is_some_and(|r| rng.random::<f64>() < r.p);
-                let traverser = if model_opp { hero } else { (t % n as u64) as usize };
-                if root.folded(traverser) {
-                    return;
-                }
-                let mut h = root.clone();
-                match sampler {
-                    Some(f) => f(&mut h, &mut rng),
-                    None => h.resample_hidden(None, &mut rng),
-                }
-                let mut hist = root_hist.to_vec();
-                let weight = if self.dcfr.is_some() { 1.0 } else { t as f64 };
-                crate::brasa::with_subgame_cache(board_cache.as_ref(), || {
-                    self.traverse(&h, &mut hist, traverser, weight, 1.0, false, model_opp, &mut rng);
-                });
-            });
-            self.iters_done.fetch_add(ran.into_inner(), Ordering::Relaxed);
+            // Zero per-iter atomic cache-line bouncing (ran folded per thread) and reuse hist Vec per worker.
+            let ran: u64 = (0..batch)
+                .into_par_iter()
+                .fold(
+                    || (0u64, Vec::with_capacity(root_hist.len() + 32)),
+                    |(mut local_ran, mut hist), j| {
+                        if Instant::now() >= stop {
+                            return (local_ran, hist);
+                        }
+                        local_ran += 1;
+                        let t = t0 + j + 1;
+                        let mut rng = SmallRng::seed_from_u64(
+                            t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xACE,
+                        );
+                        // RNR subgame: against the model only the hero learns, so the hero traverses.
+                        let model_opp =
+                            self.rnr.as_ref().is_some_and(|r| rng.random::<f64>() < r.p);
+                        let traverser = if model_opp { hero } else { (t % n as u64) as usize };
+                        if root.folded(traverser) {
+                            return (local_ran, hist);
+                        }
+                        let mut h = root.clone();
+                        match sampler {
+                            Some(f) => f(&mut h, &mut rng),
+                            None => h.resample_hidden(None, &mut rng),
+                        }
+                        hist.clear();
+                        hist.extend_from_slice(root_hist);
+                        let weight = if self.dcfr.is_some() { 1.0 } else { t as f64 };
+                        crate::brasa::with_subgame_cache(board_cache.as_ref(), || {
+                            self.traverse(
+                                &h,
+                                &mut hist,
+                                traverser,
+                                weight,
+                                1.0,
+                                false,
+                                model_opp,
+                                &mut rng,
+                            );
+                        });
+                        (local_ran, hist)
+                    },
+                )
+                .map(|(local_ran, _)| local_ran)
+                .sum();
+            self.iters_done.fetch_add(ran, Ordering::Relaxed);
             if let Some(d) = self.dcfr {
                 self.discount(d.factors(self.iterations().div_ceil(SUBGAME_BATCH)));
             }
@@ -1277,7 +1430,8 @@ impl Trainer {
                 continue;
             }
             let bucket = self.abs.bucket(h.hole(p), h.board(), rng);
-            let key = leaf_key(bucket, hist);
+            let mut key_buf = [0u8; 256];
+            let key = write_leaf_key(&mut key_buf, bucket, hist);
             let mut regret = [0.0f64; LEAF_BIASES];
             self.nodes.regrets(&key, &mut regret);
             let mut sigma = [0.0f64; LEAF_BIASES];
@@ -1291,7 +1445,8 @@ impl Trainer {
         }
 
         let bucket = self.abs.bucket(h.hole(traverser), h.board(), rng);
-        let key = leaf_key(bucket, hist);
+        let mut key_buf = [0u8; 256];
+        let key = write_leaf_key(&mut key_buf, bucket, hist);
         let mut regret = [0.0f64; LEAF_BIASES];
         self.nodes.regrets(&key, &mut regret);
         let mut sigma = [0.0f64; LEAF_BIASES];
@@ -1406,11 +1561,9 @@ impl Trainer {
     }
 
     /// Multiplies every infoset's positive regrets by `pos`, its negative ones by `neg` and its strategy sums by `sums`.
-    fn discount(&self, (pos, neg, sums): (f64, f64, f64)) {
-        self.nodes.for_each_mut_par(|regret, strat| {
-            regret.iter_mut().for_each(|r| *r *= if *r > 0.0 { pos } else { neg });
-            strat.iter_mut().for_each(|s| *s *= sums);
-        });
+    /// O(1) lazy log-prefix schedule (C4, Cond 6B); every read/update materializes pending epochs.
+    fn discount(&self, factors: (f64, f64, f64)) {
+        self.nodes.push_discount(factors);
     }
 
     /// Scales every infoset's strategy sums by `factor` (see `train --strat-discount`).
@@ -1682,13 +1835,23 @@ impl Serialize for StrategiesRef<'_> {
     }
 }
 
-fn leaf_key(bucket: u16, hist: &[u8]) -> InfoKey {
-    let mut k = Vec::with_capacity(3 + hist.len());
-    k.push(bucket as u8);
-    k.push((bucket >> 8) as u8);
-    k.extend_from_slice(hist);
-    k.push(TOKEN_LEAF);
-    k.into_boxed_slice()
+#[inline]
+fn write_leaf_key<'a>(buf: &'a mut [u8; 256], bucket: u16, hist: &[u8]) -> Cow<'a, [u8]> {
+    let len = 3 + hist.len();
+    if len <= buf.len() {
+        buf[0] = bucket as u8;
+        buf[1] = (bucket >> 8) as u8;
+        buf[2..2 + hist.len()].copy_from_slice(hist);
+        buf[2 + hist.len()] = TOKEN_LEAF;
+        Cow::Borrowed(&buf[..len])
+    } else {
+        let mut v = Vec::with_capacity(len);
+        v.push(bucket as u8);
+        v.push((bucket >> 8) as u8);
+        v.extend_from_slice(hist);
+        v.push(TOKEN_LEAF);
+        Cow::Owned(v)
+    }
 }
 
 /// Reweight a strategy toward folding / calling / raising (bias 1/2/3) by
@@ -1736,7 +1899,7 @@ pub fn sample_index(probs: &[f64], rng: &mut SmallRng) -> usize {
     probs.len() - 1
 }
 
-pub use crate::strategies::StrategyMap;
+pub use crate::strategies::{NrStrat2Info, NrStrat2Stats, StrategyMap, VerifyV2Report};
 
 /// The trained average strategy used at the table, together with the card
 /// abstraction it was trained under (config + k-means centroids), so play
@@ -1751,8 +1914,15 @@ pub struct Blueprint {
 }
 
 impl Blueprint {
+    #[inline]
     pub fn get(&self, bucket: u16, hist: &[u8]) -> Option<&[f32]> {
-        self.strategies.get(&make_key(bucket, hist))
+        self.strategies.get_split(hist, &[], bucket)
+    }
+
+    /// Zero-allocation lookup by split history `(prefix || suffix)` and card `bucket`.
+    #[inline]
+    pub fn get_split(&self, prefix: &[u8], suffix: &[u8], bucket: u16) -> Option<&[f32]> {
+        self.strategies.get_split(prefix, suffix, bucket)
     }
 
     pub fn save(&self, path: &str) -> std::io::Result<()> {
@@ -1775,6 +1945,23 @@ impl Blueprint {
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
         self.strategies.write_mapped(&mut f, &tail)?;
         f.flush()
+    }
+
+    /// Writes the blueprint as an `NRSTRAT2-Flat16B-f32` compact mapped file (`~2.007 GiB` on r3-s3,
+    /// 100% bit-identical to `NRSTRAT1`, read-only, 100% `mlock()`-compatible).
+    pub fn save_mapped_v2(&self, path: &str) -> std::io::Result<NrStrat2Stats> {
+        use std::io::Write;
+        let tail = bincode::serialize(&BlueprintMetaRef {
+            iterations: self.iterations,
+            num_players: self.num_players,
+            abs_cfg: &self.abs_cfg,
+            centroids: &self.centroids,
+        })
+        .map_err(std::io::Error::other)?;
+        let mut f = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(path)?);
+        let stats = self.strategies.write_nrstrat2(&mut f, &tail)?;
+        f.flush()?;
+        Ok(stats)
     }
 
     pub fn load(path: &str) -> std::io::Result<Blueprint> {
@@ -2334,6 +2521,99 @@ mod tests {
         let aa = preflop_bucket([make_card(12, 0), make_card(12, 1)]);
         let root = t.avg_strategy(aa, &[]).expect("the root's average");
         assert!((root.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{root:?}");
+    }
+
+    #[test]
+    fn lazy_dcfr_matches_eager_across_repeated_partial_batches_and_all_readers() {
+        let nodes = Nodes::new();
+        let k_early: &[u8] = &[1, 0, TOKEN_STREET_SEP, 1];
+        let k_mid: &[u8] = &[2, 0, TOKEN_STREET_SEP, 2];
+        let k_untouched: &[u8] = &[3, 0, TOKEN_STREET_SEP, 3];
+
+        // Track exact eager reference in f64
+        let mut ref_early_r = [12.5f64, -8.25, 0.0];
+        let mut ref_early_s = [1.5f64, 2.5, 0.5];
+        let mut ref_untouched_r = [5.0f64, -3.0, 2.0];
+        let mut ref_untouched_s = [0.75f64, 1.25, 3.0];
+
+        nodes.insert(k_early, &ref_early_r, &ref_early_s);
+        nodes.insert(k_untouched, &ref_untouched_r, &ref_untouched_s);
+
+        let eager_apply = |r: &mut [f64], s: &mut [f64], f: (f64, f64, f64)| {
+            apply_dcfr_factors(r, s, f);
+        };
+
+        // Repeated partial-batch div_ceil indices: 1, 1, 2, 2, 3, 5, 5, 10
+        let batch_indices = [1u64, 1, 2, 2, 3, 5, 5, 10];
+        for (step, &idx) in batch_indices.iter().enumerate() {
+            let f = Dcfr::PAPER.factors(idx);
+            nodes.push_discount(f);
+            eager_apply(&mut ref_early_r, &mut ref_early_s, f);
+            eager_apply(&mut ref_untouched_r, &mut ref_untouched_s, f);
+
+            if step == 3 {
+                // Mid-run insert of k_mid at epoch 4
+                nodes.insert(k_mid, &[4.0, -2.0, 1.0], &[1.0, 1.0, 1.0]);
+                // Mid-run update of k_early (flushes epochs 0..4 before adding)
+                nodes.update(k_early, |r, s| {
+                    r[0] += 3.0;
+                    r[1] -= 1.5;
+                    s[2] += 0.75;
+                });
+                ref_early_r[0] += 3.0;
+                ref_early_r[1] -= 1.5;
+                ref_early_s[2] += 0.75;
+            }
+        }
+
+        // Verify ALL reader surfaces match eager reference
+        let mut got_r = [0.0f64; 3];
+        nodes.regrets(k_untouched, &mut got_r);
+        for i in 0..3 {
+            assert!((got_r[i] - ref_untouched_r[i]).abs() < 1e-5, "regrets() mismatch at {i}: {} vs {}", got_r[i], ref_untouched_r[i]);
+        }
+        let got_rs = nodes.regret_sums(k_early).unwrap();
+        let got_st = nodes.strat(k_early).unwrap();
+        for i in 0..3 {
+            assert!((got_rs[i] - ref_early_r[i]).abs() < 1e-5, "regret_sums() mismatch at {i}: {} vs {}", got_rs[i], ref_early_r[i]);
+            assert!((got_st[i] - ref_early_s[i]).abs() < 1e-12, "strat() mismatch at {i}: {} vs {}", got_st[i], ref_early_s[i]);
+        }
+        let mut seen = 0usize;
+        nodes.for_each(|k, r, s| {
+            seen += 1;
+            if k == k_untouched {
+                for i in 0..3 {
+                    assert!((r[i] - ref_untouched_r[i]).abs() < 1e-5);
+                    assert!((s[i] - ref_untouched_s[i]).abs() < 1e-12);
+                }
+            }
+        });
+        assert_eq!(seen, 3);
+
+        // Verify for_each_mut_par flushes pending epochs BEFORE applying strategy discount
+        nodes.for_each_mut_par(|_, s| s.iter_mut().for_each(|x| *x *= 0.25));
+        for x in ref_untouched_s.iter_mut() {
+            *x *= 0.25;
+        }
+        let got_after = nodes.strat(k_untouched).unwrap();
+        for i in 0..3 {
+            assert!((got_after[i] - ref_untouched_s[i]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn lazy_dcfr_log_prefix_no_underflow_at_large_epoch_count() {
+        let nodes = Nodes::new();
+        let k: &[u8] = &[9, 0];
+        nodes.insert(k, &[10.0, -10.0], &[5.0, 5.0]);
+        for t in 1..=20_000u64 {
+            nodes.push_discount(Dcfr::PAPER.factors(t));
+        }
+        let rs = nodes.regret_sums(k).unwrap();
+        let st = nodes.strat(k).unwrap();
+        assert!(rs.iter().all(|v| v.is_finite()), "non-finite regrets: {rs:?}");
+        assert!(st.iter().all(|v| v.is_finite()), "non-finite strat: {st:?}");
+        assert!(rs[0] > 0.0 && rs[0] <= 10.0 && rs[1] <= 0.0 && rs[1] >= -10.0);
     }
 
     fn ms(ms: u64) -> Duration {

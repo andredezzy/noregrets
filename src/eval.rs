@@ -6,6 +6,7 @@
 //! 5 flush, 6 full house, 7 quads, 8 straight flush.
 
 use crate::cards::{rank, suit, Card};
+use std::sync::OnceLock;
 
 pub const CAT_HIGH: u32 = 0;
 pub const CAT_PAIR: u32 = 1;
@@ -17,153 +18,153 @@ pub const CAT_FULL_HOUSE: u32 = 6;
 pub const CAT_QUADS: u32 = 7;
 pub const CAT_STRAIGHT_FLUSH: u32 = 8;
 
-#[inline(always)]
-fn pack(cat: u32, ranks: &[u32]) -> u32 {
-    let mut v = cat << 20;
-    let mut shift = 16;
-    for &r in ranks {
-        v |= r << shift;
-        shift -= 4;
-    }
-    v
+/// Precomputed L1-resident 13-bit rank-mask LUTs (< 112 KB total, zero external crates).
+struct EvalLuts {
+    /// Highest straight rank (3..=12), or 0 when mask has no 5-card straight.
+    straight: [u8; 8192],
+    /// Top 5 set bits packed into bits 19..0 (`r0<<16 | r1<<12 | r2<<8 | r3<<4 | r4`).
+    top5: [u32; 8192],
+    /// Top 3 set bits packed into bits 15..4 (`r0<<12 | r1<<8 | r2<<4`), ready to OR with `(CAT_PAIR<<20) | (pair<<16)`.
+    top3_shifted: [u32; 8192],
+    /// Top 2 set bits packed into bits 15..8 (`r0<<12 | r1<<8`), ready to OR with `(CAT_TRIPS<<20) | (trips<<16)`.
+    top2_shifted: [u32; 8192],
 }
 
-/// Highest rank of a 5-in-a-row within a 13-bit rank mask, or None.
-/// Handles the wheel (A-2-3-4-5) where the high card is the 5 (rank index 3).
-#[inline(always)]
-fn straight_high(mask: u16) -> Option<u32> {
-    // Check from ace-high down to six-high.
-    for high in (4..=12u32).rev() {
-        let need = 0b11111u16 << (high - 4);
-        if mask & need == need {
-            return Some(high);
-        }
-    }
-    // Wheel: A,2,3,4,5 -> bits 12,0,1,2,3
-    let wheel = (1u16 << 12) | 0b1111;
-    if mask & wheel == wheel {
-        return Some(3);
-    }
-    None
-}
-
-/// Take the top `n` set bits of a 13-bit mask, highest first.
-#[inline(always)]
-fn top_ranks(mask: u16, n: usize, out: &mut [u32; 5]) -> usize {
-    let mut cnt = 0;
-    for r in (0..13u32).rev() {
-        if mask & (1 << r) != 0 {
-            out[cnt] = r;
-            cnt += 1;
-            if cnt == n {
-                break;
+fn eval_luts() -> &'static EvalLuts {
+    static LUTS: OnceLock<Box<EvalLuts>> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut luts = Box::new(EvalLuts {
+            straight: [0; 8192],
+            top5: [0; 8192],
+            top3_shifted: [0; 8192],
+            top2_shifted: [0; 8192],
+        });
+        for m in 0..8192usize {
+            let mask = m as u16;
+            // Straight high (including wheel A-2-3-4-5 -> 3)
+            let mut sh = 0u8;
+            for high in (4..=12u32).rev() {
+                let need = 0b11111u16 << (high - 4);
+                if mask & need == need {
+                    sh = high as u8;
+                    break;
+                }
             }
+            if sh == 0 {
+                let wheel = (1u16 << 12) | 0b1111;
+                if mask & wheel == wheel {
+                    sh = 3;
+                }
+            }
+            luts.straight[m] = sh;
+
+            // Top set bits highest-first
+            let mut tops = [0u32; 5];
+            let mut cnt = 0usize;
+            for r in (0..13u32).rev() {
+                if mask & (1 << r) != 0 {
+                    tops[cnt] = r;
+                    cnt += 1;
+                    if cnt == 5 {
+                        break;
+                    }
+                }
+            }
+            luts.top5[m] = (tops[0] << 16)
+                | (tops[1] << 12)
+                | (tops[2] << 8)
+                | (tops[3] << 4)
+                | tops[4];
+            luts.top3_shifted[m] = (tops[0] << 12) | (tops[1] << 8) | (tops[2] << 4);
+            luts.top2_shifted[m] = (tops[0] << 12) | (tops[1] << 8);
         }
-    }
-    cnt
+        luts
+    })
 }
 
-/// Evaluate the best 5-card hand from exactly 7 cards.
+#[inline(always)]
+fn highest_bit(mask: u16) -> u32 {
+    debug_assert_ne!(mask, 0);
+    15 - mask.leading_zeros()
+}
+
+/// Evaluate the best 5-card hand from exactly 7 cards (13-bit mask LUTs + bit-parallel rank sets,
+/// 100% bit-identical to the reference scalar evaluator).
+#[inline]
 pub fn eval7(cards: &[Card; 7]) -> u32 {
-    let mut counts = [0u8; 13];
+    let luts = eval_luts();
     let mut suit_masks = [0u16; 4];
+    let mut r1: u16 = 0; // ranks appearing >= 1 time
+    let mut r2: u16 = 0; // ranks appearing >= 2 times
+    let mut r3: u16 = 0; // ranks appearing >= 3 times
+    let mut r4: u16 = 0; // ranks appearing == 4 times
+
     for &c in cards {
-        counts[rank(c) as usize] += 1;
-        suit_masks[suit(c) as usize] |= 1 << rank(c);
+        let bit = 1u16 << rank(c);
+        suit_masks[suit(c) as usize] |= bit;
+        r4 |= r3 & bit;
+        r3 |= r2 & bit;
+        r2 |= r1 & bit;
+        r1 |= bit;
     }
 
-    // Flush / straight flush
+    // Flush / straight flush (a 7-card hand can have at most one suit with >= 5 cards)
     for sm in suit_masks {
         if sm.count_ones() >= 5 {
-            if let Some(h) = straight_high(sm) {
-                return pack(CAT_STRAIGHT_FLUSH, &[h]);
+            let sh = luts.straight[sm as usize];
+            if sh != 0 {
+                return (CAT_STRAIGHT_FLUSH << 20) | (u32::from(sh) << 16);
             }
-            let mut tops = [0u32; 5];
-            top_ranks(sm, 5, &mut tops);
-            return pack(CAT_FLUSH, &tops);
+            return (CAT_FLUSH << 20) | luts.top5[sm as usize];
         }
     }
 
-    let mut rank_mask: u16 = 0;
-    let mut quad: i32 = -1;
-    let mut trips_hi: i32 = -1;
-    let mut trips_lo: i32 = -1;
-    let mut pair_hi: i32 = -1;
-    let mut pair_lo: i32 = -1;
-    for r in (0..13usize).rev() {
-        let n = counts[r];
-        if n == 0 {
-            continue;
-        }
-        rank_mask |= 1 << r;
-        match n {
-            4 => quad = r as i32,
-            3 => {
-                if trips_hi < 0 {
-                    trips_hi = r as i32;
-                } else if trips_lo < 0 {
-                    trips_lo = r as i32;
-                }
-            }
-            2 => {
-                if pair_hi < 0 {
-                    pair_hi = r as i32;
-                } else if pair_lo < 0 {
-                    pair_lo = r as i32;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if quad >= 0 {
-        // Best kicker among remaining ranks
-        let kicker_mask = rank_mask & !(1u16 << quad);
-        let mut tops = [0u32; 5];
-        top_ranks(kicker_mask, 1, &mut tops);
-        return pack(CAT_QUADS, &[quad as u32, tops[0]]);
+    // Quads
+    if r4 != 0 {
+        let quad = highest_bit(r4);
+        let kicker = highest_bit(r1 & !r4);
+        return (CAT_QUADS << 20) | (quad << 16) | (kicker << 12);
     }
 
     // Full house: trips + (second trips as pair, or best pair)
-    if trips_hi >= 0 {
-        let pair_part = if trips_lo >= 0 {
-            trips_lo.max(pair_hi)
-        } else {
-            pair_hi
-        };
-        if pair_part >= 0 {
-            return pack(CAT_FULL_HOUSE, &[trips_hi as u32, pair_part as u32]);
+    if r3 != 0 {
+        let trips_hi = highest_bit(r3);
+        let pair_mask = r2 & !(1u16 << trips_hi);
+        if pair_mask != 0 {
+            let pair_part = highest_bit(pair_mask);
+            return (CAT_FULL_HOUSE << 20) | (trips_hi << 16) | (pair_part << 12);
         }
     }
 
-    if let Some(h) = straight_high(rank_mask) {
-        return pack(CAT_STRAIGHT, &[h]);
+    // Straight
+    let sh = luts.straight[r1 as usize];
+    if sh != 0 {
+        return (CAT_STRAIGHT << 20) | (u32::from(sh) << 16);
     }
 
-    if trips_hi >= 0 {
-        let kicker_mask = rank_mask & !(1u16 << trips_hi);
-        let mut tops = [0u32; 5];
-        top_ranks(kicker_mask, 2, &mut tops);
-        return pack(CAT_TRIPS, &[trips_hi as u32, tops[0], tops[1]]);
+    // Trips (no pair, since full house already returned)
+    if r3 != 0 {
+        let trips_hi = highest_bit(r3);
+        let kicker_mask = r1 & !(1u16 << trips_hi);
+        return (CAT_TRIPS << 20) | (trips_hi << 16) | luts.top2_shifted[kicker_mask as usize];
     }
 
-    if pair_hi >= 0 && pair_lo >= 0 {
-        let kicker_mask = rank_mask & !(1u16 << pair_hi) & !(1u16 << pair_lo);
-        let mut tops = [0u32; 5];
-        top_ranks(kicker_mask, 1, &mut tops);
-        return pack(CAT_TWO_PAIR, &[pair_hi as u32, pair_lo as u32, tops[0]]);
+    // Two pair or one pair
+    if r2 != 0 {
+        let pair_hi = highest_bit(r2);
+        let rem_pairs = r2 & !(1u16 << pair_hi);
+        if rem_pairs != 0 {
+            let pair_lo = highest_bit(rem_pairs);
+            let kicker_mask = r1 & !(1u16 << pair_hi) & !(1u16 << pair_lo);
+            let kicker = highest_bit(kicker_mask);
+            return (CAT_TWO_PAIR << 20) | (pair_hi << 16) | (pair_lo << 12) | (kicker << 8);
+        }
+        let kicker_mask = r1 & !(1u16 << pair_hi);
+        return (CAT_PAIR << 20) | (pair_hi << 16) | luts.top3_shifted[kicker_mask as usize];
     }
 
-    if pair_hi >= 0 {
-        let kicker_mask = rank_mask & !(1u16 << pair_hi);
-        let mut tops = [0u32; 5];
-        top_ranks(kicker_mask, 3, &mut tops);
-        return pack(CAT_PAIR, &[pair_hi as u32, tops[0], tops[1], tops[2]]);
-    }
-
-    let mut tops = [0u32; 5];
-    top_ranks(rank_mask, 5, &mut tops);
-    pack(CAT_HIGH, &tops)
+    // High card
+    (CAT_HIGH << 20) | luts.top5[r1 as usize]
 }
 
 /// Convenience: evaluate 2 hole cards + 3..5 board cards (pads via best-of available
@@ -197,7 +198,7 @@ pub fn category_name(value: u32) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: spot checks + differential test against an independent naive evaluator.
+// Tests: spot checks + differential test vs naive AND 1M-hand 0-diff vs reference scalar eval7.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
@@ -210,6 +211,132 @@ mod tests {
         let v = parse_cards(s).unwrap();
         let arr: [Card; 7] = v.try_into().unwrap();
         eval7(&arr)
+    }
+
+    /// Verbatim original scalar `eval7` from 508e350 for 1M-hand 0-diff verification.
+    fn eval7_reference(cards: &[Card; 7]) -> u32 {
+        fn pack_ref(cat: u32, ranks: &[u32]) -> u32 {
+            let mut v = cat << 20;
+            let mut shift = 16;
+            for &r in ranks {
+                v |= r << shift;
+                shift -= 4;
+            }
+            v
+        }
+        fn straight_high_ref(mask: u16) -> Option<u32> {
+            for high in (4..=12u32).rev() {
+                let need = 0b11111u16 << (high - 4);
+                if mask & need == need {
+                    return Some(high);
+                }
+            }
+            let wheel = (1u16 << 12) | 0b1111;
+            if mask & wheel == wheel {
+                return Some(3);
+            }
+            None
+        }
+        fn top_ranks_ref(mask: u16, n: usize, out: &mut [u32; 5]) -> usize {
+            let mut cnt = 0;
+            for r in (0..13u32).rev() {
+                if mask & (1 << r) != 0 {
+                    out[cnt] = r;
+                    cnt += 1;
+                    if cnt == n {
+                        break;
+                    }
+                }
+            }
+            cnt
+        }
+        let mut counts = [0u8; 13];
+        let mut suit_masks = [0u16; 4];
+        for &c in cards {
+            counts[rank(c) as usize] += 1;
+            suit_masks[suit(c) as usize] |= 1 << rank(c);
+        }
+        for sm in suit_masks {
+            if sm.count_ones() >= 5 {
+                if let Some(h) = straight_high_ref(sm) {
+                    return pack_ref(CAT_STRAIGHT_FLUSH, &[h]);
+                }
+                let mut tops = [0u32; 5];
+                top_ranks_ref(sm, 5, &mut tops);
+                return pack_ref(CAT_FLUSH, &tops);
+            }
+        }
+        let mut rank_mask: u16 = 0;
+        let mut quad: i32 = -1;
+        let mut trips_hi: i32 = -1;
+        let mut trips_lo: i32 = -1;
+        let mut pair_hi: i32 = -1;
+        let mut pair_lo: i32 = -1;
+        for r in (0..13usize).rev() {
+            let n = counts[r];
+            if n == 0 {
+                continue;
+            }
+            rank_mask |= 1 << r;
+            match n {
+                4 => quad = r as i32,
+                3 => {
+                    if trips_hi < 0 {
+                        trips_hi = r as i32;
+                    } else if trips_lo < 0 {
+                        trips_lo = r as i32;
+                    }
+                }
+                2 => {
+                    if pair_hi < 0 {
+                        pair_hi = r as i32;
+                    } else if pair_lo < 0 {
+                        pair_lo = r as i32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if quad >= 0 {
+            let kicker_mask = rank_mask & !(1u16 << quad);
+            let mut tops = [0u32; 5];
+            top_ranks_ref(kicker_mask, 1, &mut tops);
+            return pack_ref(CAT_QUADS, &[quad as u32, tops[0]]);
+        }
+        if trips_hi >= 0 {
+            let pair_part = if trips_lo >= 0 {
+                trips_lo.max(pair_hi)
+            } else {
+                pair_hi
+            };
+            if pair_part >= 0 {
+                return pack_ref(CAT_FULL_HOUSE, &[trips_hi as u32, pair_part as u32]);
+            }
+        }
+        if let Some(h) = straight_high_ref(rank_mask) {
+            return pack_ref(CAT_STRAIGHT, &[h]);
+        }
+        if trips_hi >= 0 {
+            let kicker_mask = rank_mask & !(1u16 << trips_hi);
+            let mut tops = [0u32; 5];
+            top_ranks_ref(kicker_mask, 2, &mut tops);
+            return pack_ref(CAT_TRIPS, &[trips_hi as u32, tops[0], tops[1]]);
+        }
+        if pair_hi >= 0 && pair_lo >= 0 {
+            let kicker_mask = rank_mask & !(1u16 << pair_hi) & !(1u16 << pair_lo);
+            let mut tops = [0u32; 5];
+            top_ranks_ref(kicker_mask, 1, &mut tops);
+            return pack_ref(CAT_TWO_PAIR, &[pair_hi as u32, pair_lo as u32, tops[0]]);
+        }
+        if pair_hi >= 0 {
+            let kicker_mask = rank_mask & !(1u16 << pair_hi);
+            let mut tops = [0u32; 5];
+            top_ranks_ref(kicker_mask, 3, &mut tops);
+            return pack_ref(CAT_PAIR, &[pair_hi as u32, tops[0], tops[1], tops[2]]);
+        }
+        let mut tops = [0u32; 5];
+        top_ranks_ref(rank_mask, 5, &mut tops);
+        pack_ref(CAT_HIGH, &tops)
     }
 
     #[test]
@@ -230,27 +357,37 @@ mod tests {
 
     #[test]
     fn orderings() {
-        // Kings full over queens full
         assert!(e("Kc Kd Kh Qc Qd 2d 3h") > e("Qc Qd Qh Kc Kd 2d 3h"));
-        // Wheel straight loses to six-high straight
         assert!(e("Ac 2d 3h 4s 5c 9d 8h") < e("2c 3d 4h 5s 6c 9d Kh"));
-        // Ace-high flush beats king-high flush
         assert!(e("As 9s 5s 3s 2s Kc Qd") > e("Ks 9s 5s 3s 2s Ac Qd"));
-        // Kicker matters on pair
         assert!(e("Ac Ad Kh Qc Jd 2d 3h") > e("Ac Ad Kh Qc Td 2d 3h"));
-        // Trips with 3 pairs on board: best two pair uses third-pair kicker correctly
         assert!(e("Ac Ad Kh Kc Qd Qh 2s") > e("Ac Ad Kh Kc Jd Jh 2s"));
     }
 
-    // Independent naive implementation: best of the 21 5-card combos,
-    // each ranked with straightforward sort-and-count logic.
+    /// Cond 6A gate: 1,000,000 random 7-card hands exact 0-diff vs reference scalar eval7.
+    #[test]
+    fn eval7_1m_zero_diff_vs_reference() {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(0x2B_E7A1_1000_0000);
+        let mut deck = crate::cards::fresh_deck();
+        for i in 0..1_000_000usize {
+            // Partial Fisher-Yates for 7 cards
+            for k in 0..7 {
+                let j = rand::Rng::random_range(&mut rng, k..52);
+                deck.swap(k, j);
+            }
+            let arr: [Card; 7] = deck[..7].try_into().unwrap();
+            let got = eval7(&arr);
+            let want = eval7_reference(&arr);
+            assert_eq!(got, want, "eval7 mismatch at hand {i}: {arr:?}");
+        }
+    }
+
     fn naive5(cards: &[Card; 5]) -> u64 {
         let mut ranks: Vec<u8> = cards.iter().map(|&c| rank(c)).collect();
         ranks.sort_unstable_by(|a, b| b.cmp(a));
         let flush = cards.iter().all(|&c| suit(c) == suit(cards[0]));
 
-        // count multiplicities
-        let mut counts: Vec<(u8, u8)> = Vec::new(); // (count, rank), sorted desc
+        let mut counts: Vec<(u8, u8)> = Vec::new();
         for &r in &ranks {
             match counts.iter_mut().find(|(_, rr)| *rr == r) {
                 Some((n, _)) => *n += 1,
@@ -259,7 +396,6 @@ mod tests {
         }
         counts.sort_unstable_by(|a, b| b.cmp(a));
 
-        // straight detection over 5 distinct sorted ranks
         let distinct = counts.len() == 5;
         let mut straight = false;
         let mut s_high = 0u8;

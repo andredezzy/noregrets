@@ -355,11 +355,18 @@ struct SweepAcc {
     t_pair: u32,
 }
 
-/// Exact O(N log N) showdown sweep for all 1,081 legal combos on 5-card `board5`.
-/// `is_pair[ci]` is evaluated on the root board (flop, turn, or river), matching the exact
-/// conditioning of `postflop_rank_vs_pairs`.
-fn sweep_river_5(board5: &[Card; 5], is_pair: &[bool; NUM_COMBOS], acc: &mut [SweepAcc; NUM_COMBOS]) {
-    let combos = all_combos();
+fn cached_combos() -> &'static [[Card; 2]; NUM_COMBOS] {
+    static COMBOS: OnceLock<Box<[[Card; 2]; NUM_COMBOS]>> = OnceLock::new();
+    COMBOS.get_or_init(|| {
+        let v = all_combos();
+        let arr: [[Card; 2]; NUM_COMBOS] = v.try_into().expect("NUM_COMBOS entries");
+        Box::new(arr)
+    })
+}
+
+/// Evaluate and sort all 1,081 legal hole combos on 5-card `board5` ONCE.
+fn eval_and_sort_river_5(board5: &[Card; 5]) -> [(u32, u16); 1081] {
+    let combos = cached_combos();
     let mut on_board = [false; 52];
     for &c in board5 {
         on_board[c as usize] = true;
@@ -375,6 +382,18 @@ fn sweep_river_5(board5: &[Card; 5], is_pair: &[bool; NUM_COMBOS], acc: &mut [Sw
     }
     debug_assert_eq!(n_active, 1081);
     active.sort_unstable_by_key(|&(v, _)| v);
+    active
+}
+
+/// Linear O(N) showdown sweep over an ALREADY-SORTED 5-card `active` list against a specific
+/// street's `is_pair` table (flop, turn, or river — Cond 6A per-street `is_pair` exactness).
+fn sweep_sorted_5(
+    active: &[(u32, u16); 1081],
+    is_pair: &[bool; NUM_COMBOS],
+    acc: &mut [SweepAcc; NUM_COMBOS],
+) {
+    let combos = cached_combos();
+    let n_active = active.len();
 
     let mut below_total = 0u32;
     let mut card_below = [0u32; 52];
@@ -435,8 +454,14 @@ fn sweep_river_5(board5: &[Card; 5], is_pair: &[bool; NUM_COMBOS], acc: &mut [Sw
     }
 }
 
+/// Exact O(N log N) showdown sweep for all 1,081 legal combos on 5-card `board5`.
+fn sweep_river_5(board5: &[Card; 5], is_pair: &[bool; NUM_COMBOS], acc: &mut [SweepAcc; NUM_COMBOS]) {
+    let active = eval_and_sort_river_5(board5);
+    sweep_sorted_5(&active, is_pair, acc);
+}
+
 fn root_pair_info(board: &[Card]) -> ([bool; NUM_COMBOS], [u16; NUM_COMBOS]) {
-    let combos = all_combos();
+    let combos = cached_combos();
     let mut on_board = [false; 52];
     for &c in board {
         on_board[c as usize] = true;
@@ -497,6 +522,7 @@ fn build_river_strength_table(board5: &[Card; 5]) -> BoardStrengthTable {
     finalize_table(&acc, &pair_count, 990.0, 1.0)
 }
 
+#[cfg(test)]
 fn build_turn_strength_table(board4: &[Card; 4], parallel: bool) -> BoardStrengthTable {
     let (is_pair, pair_count) = root_pair_info(board4);
     let mut on_board = [false; 52];
@@ -546,6 +572,7 @@ fn build_turn_strength_table(board4: &[Card; 4], parallel: bool) -> BoardStrengt
     finalize_table(&acc, &pair_count, 45_540.0, 44.0)
 }
 
+#[cfg(test)]
 fn build_flop_strength_table(board3: &[Card; 3], parallel: bool) -> BoardStrengthTable {
     let (is_pair, pair_count) = root_pair_info(board3);
     let mut on_board = [false; 52];
@@ -619,19 +646,200 @@ enum SubgameCacheInner {
     Turn {
         board4: [Card; 4],
         turn_table: Box<BoardStrengthTable>,
-        rivers: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+        rivers: Box<[Option<Box<BoardStrengthTable>>]>,
     },
     Flop {
         board3: [Card; 3],
         flop_table: Box<BoardStrengthTable>,
-        turns: Box<[OnceLock<Box<BoardStrengthTable>>]>,
-        rivers: Box<[OnceLock<Box<BoardStrengthTable>>]>,
+        turns: Box<[Option<Box<BoardStrengthTable>>]>,
+        rivers: Box<[Option<Box<BoardStrengthTable>>]>,
     },
 }
 
+/// Build Turn + all 48 River tables in ONE deduplicated pass (2x fewer eval7 calls, 0-ULP exact
+/// with per-street `is_pair` for board4 and every board5).
+fn build_turn_and_rivers(board4: &[Card; 4], parallel: bool) -> (Box<BoardStrengthTable>, Box<[Option<Box<BoardStrengthTable>>]>) {
+    let (turn_is_pair, turn_pair_count) = root_pair_info(board4);
+    let mut on_board = [false; 52];
+    for &c in board4 {
+        on_board[c as usize] = true;
+    }
+    let mut rem = [0 as Card; 48];
+    let mut n = 0;
+    for c in 0..52u8 {
+        if !on_board[c as usize] {
+            rem[n] = c;
+            n += 1;
+        }
+    }
+    debug_assert_eq!(n, 48);
+
+    let per_river: Vec<(Card, Box<[SweepAcc; NUM_COMBOS]>, Box<BoardStrengthTable>)> = if parallel {
+        rem.par_iter()
+            .map(|&r| {
+                let b5 = [board4[0], board4[1], board4[2], board4[3], r];
+                let active = eval_and_sort_river_5(&b5);
+                let mut turn_part = Box::new([SweepAcc::default(); NUM_COMBOS]);
+                sweep_sorted_5(&active, &turn_is_pair, &mut turn_part);
+                let (riv_is_pair, riv_pair_count) = root_pair_info(&b5);
+                let mut riv_acc = [SweepAcc::default(); NUM_COMBOS];
+                sweep_sorted_5(&active, &riv_is_pair, &mut riv_acc);
+                let riv_tbl = Box::new(finalize_table(&riv_acc, &riv_pair_count, 990.0, 1.0));
+                (r, turn_part, riv_tbl)
+            })
+            .collect()
+    } else {
+        rem.iter()
+            .map(|&r| {
+                let b5 = [board4[0], board4[1], board4[2], board4[3], r];
+                let active = eval_and_sort_river_5(&b5);
+                let mut turn_part = Box::new([SweepAcc::default(); NUM_COMBOS]);
+                sweep_sorted_5(&active, &turn_is_pair, &mut turn_part);
+                let (riv_is_pair, riv_pair_count) = root_pair_info(&b5);
+                let mut riv_acc = [SweepAcc::default(); NUM_COMBOS];
+                sweep_sorted_5(&active, &riv_is_pair, &mut riv_acc);
+                let riv_tbl = Box::new(finalize_table(&riv_acc, &riv_pair_count, 990.0, 1.0));
+                (r, turn_part, riv_tbl)
+            })
+            .collect()
+    };
+
+    let mut turn_acc = Box::new([SweepAcc::default(); NUM_COMBOS]);
+    let mut rivers: Vec<Option<Box<BoardStrengthTable>>> = (0..52).map(|_| None).collect();
+    for (r, part, riv_tbl) in per_river {
+        for i in 0..NUM_COMBOS {
+            turn_acc[i].w_any += part[i].w_any;
+            turn_acc[i].t_any += part[i].t_any;
+            turn_acc[i].w_pair += part[i].w_pair;
+            turn_acc[i].t_pair += part[i].t_pair;
+        }
+        rivers[r as usize] = Some(riv_tbl);
+    }
+    let turn_table = Box::new(finalize_table(&turn_acc, &turn_pair_count, 45_540.0, 44.0));
+    (turn_table, rivers.into_boxed_slice())
+}
+
+/// Build Flop + all 49 Turn + all 1,176 River tables in ONE deduplicated pass (4x fewer eval7
+/// calls: 1,176 eval_and_sort_river_5 calls instead of 4,704; 0-ULP exact with per-street
+/// `is_pair` for board3, each of 49 board4s, and each of 1,176 board5s!).
+fn build_flop_turn_and_rivers(
+    board3: &[Card; 3],
+    parallel: bool,
+) -> (
+    Box<BoardStrengthTable>,
+    Box<[Option<Box<BoardStrengthTable>>]>,
+    Box<[Option<Box<BoardStrengthTable>>]>,
+) {
+    let (flop_is_pair, flop_pair_count) = root_pair_info(board3);
+    let mut on_board = [false; 52];
+    for &c in board3 {
+        on_board[c as usize] = true;
+    }
+    let mut rem = [0 as Card; 49];
+    let mut n = 0;
+    for c in 0..52u8 {
+        if !on_board[c as usize] {
+            rem[n] = c;
+            n += 1;
+        }
+    }
+    debug_assert_eq!(n, 49);
+
+    // Precompute each of the 49 turn boards' own (is_pair, pair_count) — Cond 6A!
+    let turn_pairs: Vec<([bool; NUM_COMBOS], [u16; NUM_COMBOS])> = rem
+        .iter()
+        .map(|&t| root_pair_info(&[board3[0], board3[1], board3[2], t]))
+        .collect();
+
+    // All 1,176 unordered (i < j) pairs of remaining cards.
+    let mut pairs = Vec::with_capacity(1176);
+    for i in 0..49usize {
+        for j in (i + 1)..49usize {
+            pairs.push((i, j));
+        }
+    }
+
+    // Evaluate each 5-card board ONCE; accumulate flop + both turns (each with its own is_pair!) + river table.
+    let process_chunk = |chunk: &[(usize, usize)]| {
+        let mut flop_acc = Box::new([SweepAcc::default(); NUM_COMBOS]);
+        let mut turn_accs: Vec<Box<[SweepAcc; NUM_COMBOS]>> =
+            (0..49).map(|_| Box::new([SweepAcc::default(); NUM_COMBOS])).collect();
+        let mut river_parts: Vec<(usize, Box<BoardStrengthTable>)> = Vec::with_capacity(chunk.len());
+        let mut riv_acc = [SweepAcc::default(); NUM_COMBOS];
+        for &(i, j) in chunk {
+            let t = rem[i];
+            let r = rem[j];
+            let b5 = [board3[0], board3[1], board3[2], t, r];
+            let active = eval_and_sort_river_5(&b5);
+
+            // 1) Flop accumulation (against board3 is_pair)
+            sweep_sorted_5(&active, &flop_is_pair, &mut flop_acc);
+            // 2) Turn i accumulation (against [board3, t] is_pair)
+            sweep_sorted_5(&active, &turn_pairs[i].0, &mut turn_accs[i]);
+            // 3) Turn j accumulation (against [board3, r] is_pair)
+            sweep_sorted_5(&active, &turn_pairs[j].0, &mut turn_accs[j]);
+            // 4) River table (against [board3, t, r] is_pair)
+            let (riv_is_pair, riv_pair_count) = root_pair_info(&b5);
+            riv_acc.fill(SweepAcc::default());
+            sweep_sorted_5(&active, &riv_is_pair, &mut riv_acc);
+            let riv_tbl = Box::new(finalize_table(&riv_acc, &riv_pair_count, 990.0, 1.0));
+            river_parts.push((combo_index(t, r), riv_tbl));
+        }
+        (flop_acc, turn_accs, river_parts)
+    };
+
+    let chunks: Vec<_> = if parallel {
+        let n_threads = rayon::current_num_threads().max(1);
+        let chunk_len = pairs.len().div_ceil(n_threads).max(1);
+        pairs.par_chunks(chunk_len).map(process_chunk).collect()
+    } else {
+        vec![process_chunk(&pairs)]
+    };
+
+    let mut flop_acc = Box::new([SweepAcc::default(); NUM_COMBOS]);
+    let mut turn_accs: Vec<Box<[SweepAcc; NUM_COMBOS]>> =
+        (0..49).map(|_| Box::new([SweepAcc::default(); NUM_COMBOS])).collect();
+    let mut rivers: Vec<Option<Box<BoardStrengthTable>>> = (0..NUM_COMBOS).map(|_| None).collect();
+
+    for (f_part, t_parts, r_parts) in chunks {
+        for c in 0..NUM_COMBOS {
+            flop_acc[c].w_any += f_part[c].w_any;
+            flop_acc[c].t_any += f_part[c].t_any;
+            flop_acc[c].w_pair += f_part[c].w_pair;
+            flop_acc[c].t_pair += f_part[c].t_pair;
+        }
+        for t_idx in 0..49 {
+            let dst = &mut turn_accs[t_idx];
+            let src = &t_parts[t_idx];
+            for c in 0..NUM_COMBOS {
+                dst[c].w_any += src[c].w_any;
+                dst[c].t_any += src[c].t_any;
+                dst[c].w_pair += src[c].w_pair;
+                dst[c].t_pair += src[c].t_pair;
+            }
+        }
+        for (tr_ci, tbl) in r_parts {
+            rivers[tr_ci] = Some(tbl);
+        }
+    }
+
+    let flop_table = Box::new(finalize_table(&flop_acc, &flop_pair_count, 1_070_190.0, 990.0));
+    let mut turns: Vec<Option<Box<BoardStrengthTable>>> = (0..52).map(|_| None).collect();
+    for (t_idx, &t_card) in rem.iter().enumerate() {
+        turns[t_card as usize] = Some(Box::new(finalize_table(
+            &turn_accs[t_idx],
+            &turn_pairs[t_idx].1,
+            45_540.0,
+            44.0,
+        )));
+    }
+    (flop_table, turns.into_boxed_slice(), rivers.into_boxed_slice())
+}
+
 impl SubgameBoardCache {
-    /// Build a cache rooted at `root_board` (flop, turn, or river), pre-warming the root board
-    /// table (in parallel when `parallel` is true). Returns `None` for preflop boards.
+    /// Build a cache rooted at `root_board` (flop, turn, or river), pre-warming all descendant
+    /// street tables in ONE deduplicated pass (in parallel when `parallel` is true). Returns
+    /// `None` for preflop boards.
     pub fn new(root_board: &[Card], parallel: bool) -> Option<Self> {
         let inner = match root_board.len() {
             5 => {
@@ -643,15 +851,12 @@ impl SubgameBoardCache {
             }
             4 => {
                 let board4 = [root_board[0], root_board[1], root_board[2], root_board[3]];
-                let turn_table = Box::new(build_turn_strength_table(&board4, parallel));
-                let rivers = (0..52).map(|_| OnceLock::new()).collect();
+                let (turn_table, rivers) = build_turn_and_rivers(&board4, parallel);
                 SubgameCacheInner::Turn { board4, turn_table, rivers }
             }
             3 => {
                 let board3 = [root_board[0], root_board[1], root_board[2]];
-                let flop_table = Box::new(build_flop_strength_table(&board3, parallel));
-                let turns = (0..52).map(|_| OnceLock::new()).collect();
-                let rivers = (0..NUM_COMBOS).map(|_| OnceLock::new()).collect();
+                let (flop_table, turns, rivers) = build_flop_turn_and_rivers(&board3, parallel);
                 SubgameCacheInner::Flop { board3, flop_table, turns, rivers }
             }
             _ => return None,
@@ -668,33 +873,15 @@ impl SubgameBoardCache {
             }
             SubgameCacheInner::Turn { board4, turn_table, rivers } => match board.len() {
                 4 if board == board4 => Some(turn_table.entries[ci]),
-                5 if &board[..4] == board4 => {
-                    let r = board[4];
-                    let tbl = rivers[r as usize].get_or_init(|| {
-                        let b5 = [board4[0], board4[1], board4[2], board4[3], r];
-                        Box::new(build_river_strength_table(&b5))
-                    });
-                    Some(tbl.entries[ci])
-                }
+                5 if &board[..4] == board4 => rivers[board[4] as usize].as_ref().map(|t| t.entries[ci]),
                 _ => None,
             },
             SubgameCacheInner::Flop { board3, flop_table, turns, rivers } => match board.len() {
                 3 if board == board3 => Some(flop_table.entries[ci]),
-                4 if &board[..3] == board3 => {
-                    let t = board[3];
-                    let tbl = turns[t as usize].get_or_init(|| {
-                        let b4 = [board3[0], board3[1], board3[2], t];
-                        Box::new(build_turn_strength_table(&b4, false))
-                    });
-                    Some(tbl.entries[ci])
-                }
+                4 if &board[..3] == board3 => turns[board[3] as usize].as_ref().map(|t| t.entries[ci]),
                 5 if &board[..3] == board3 => {
                     let tr = combo_index(board[3], board[4]);
-                    let tbl = rivers[tr].get_or_init(|| {
-                        let b5 = [board3[0], board3[1], board3[2], board[3], board[4]];
-                        Box::new(build_river_strength_table(&b5))
-                    });
-                    Some(tbl.entries[ci])
+                    rivers[tr].as_ref().map(|t| t.entries[ci])
                 }
                 _ => None,
             },
@@ -923,6 +1110,34 @@ pub fn intent(h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent {
     intent_by(model(), h, bot, rng)
 }
 
+/// Exact bit-identical 33-entry `powf` LUT for discrete `STRENGTH_RUNOUTS = 16` rank outputs
+/// (`0/32 ..= 32/32`), eliminating transcendental `powf` on every opponent decision (C6a).
+#[inline]
+fn fast_rank_powf(rank: f64, power: f64) -> f64 {
+    thread_local! {
+        static POW_LUT: std::cell::RefCell<(u64, [f64; 33])> = const {
+            std::cell::RefCell::new((u64::MAX, [0.0; 33]))
+        };
+    }
+    let clamped = rank.max(0.0);
+    let scaled = clamped * 32.0;
+    let idx = scaled.round() as usize;
+    if idx <= 32 && (idx as f64 / 32.0).to_bits() == clamped.to_bits() {
+        let p_bits = power.to_bits();
+        return POW_LUT.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != p_bits {
+                guard.0 = p_bits;
+                for k in 0..=32usize {
+                    guard.1[k] = (k as f64 / 32.0).powf(power);
+                }
+            }
+            guard.1[idx]
+        });
+    }
+    clamped.powf(power)
+}
+
 /// [`intent`] by the rates of `m`: a player who acts unlike the model in play (the simulator's
 /// opponents, to test what the model's errors cost).
 pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent {
@@ -971,7 +1186,7 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
     };
     let pot = f64::from(h.pot());
     if h.to_call() == 0 {
-        let r = read(postflop_rank(h.hole(p), h.board(), rng).max(0.0).powf(m.postflop_power), m.unbet_noise, rng);
+        let r = read(fast_rank_powf(postflop_rank(h.hole(p), h.board(), rng), m.postflop_power), m.unbet_noise, rng);
         let rates = m.unbet[table][st];
         if r >= rates.iter().sum::<f64>() {
             return Intent::CheckCall;
@@ -1003,7 +1218,7 @@ pub fn intent_by(m: &Model, h: &Hand, bot: usize, rng: &mut SmallRng) -> Intent 
         rng.random::<f64>()
     } else {
         let strength = if size >= m.range_from { postflop_rank_vs_pairs } else { postflop_rank };
-        read(strength(h.hole(p), h.board(), rng).max(0.0).powf(m.postflop_power), m.facing_noise[size], rng)
+        read(fast_rank_powf(strength(h.hole(p), h.board(), rng), m.postflop_power), m.facing_noise[size], rng)
     };
     if r >= cont {
         Intent::Fold
@@ -1584,5 +1799,94 @@ mod tests {
             });
         }
         assert!(total_rollouts >= 2_000_000, "ran {total_rollouts} rollouts");
+    }
+
+    /// Cond 6A gate: 0-ULP (`to_bits()`) exact equality between deduplicated single-pass
+    /// `SubgameBoardCache` and original reference `build_*_strength_table` across flop, turn,
+    /// and river (including unpaired flop, paired flop, pairing turn, pairing river, double-paired).
+    #[test]
+    fn subgame_board_cache_zero_ulp_all_streets() {
+        let boards = [
+            "Ks 9d 4c",       // unpaired flop
+            "Kh Kd 7c",       // paired flop
+            "Ah Td 6s 6c",    // turn that pairs board
+            "Qh Qd 8s 8c",    // double-paired turn
+            "Js 9s 4d 4h 2c", // river
+        ];
+        for bstr in boards {
+            let board = crate::cards::parse_cards(bstr).unwrap();
+            let cache = SubgameBoardCache::new(&board, false).expect("postflop cache");
+            let combos = cached_combos();
+
+            // Check root street exact 0-ULP
+            let ref_root = match board.len() {
+                3 => build_flop_strength_table(&[board[0], board[1], board[2]], false),
+                4 => build_turn_strength_table(&[board[0], board[1], board[2], board[3]], false),
+                5 => build_river_strength_table(&[board[0], board[1], board[2], board[3], board[4]]),
+                _ => unreachable!(),
+            };
+            for (ci, &hole) in combos.iter().enumerate() {
+                if board.contains(&hole[0]) || board.contains(&hole[1]) {
+                    continue;
+                }
+                let got = cache.lookup(hole, &board).unwrap();
+                let want = ref_root.entries[ci];
+                assert_eq!(got.w_any.to_bits(), want.w_any.to_bits(), "root w_any on {bstr}");
+                assert_eq!(got.wt_any.to_bits(), want.wt_any.to_bits(), "root wt_any on {bstr}");
+                assert_eq!(got.w_pair.to_bits(), want.w_pair.to_bits(), "root w_pair on {bstr}");
+                assert_eq!(got.wt_pair.to_bits(), want.wt_pair.to_bits(), "root wt_pair on {bstr}");
+                assert_eq!(got.pair_count, want.pair_count, "root pair_count on {bstr}");
+            }
+
+            // On flop, also check a pairing turn AND a non-pairing turn AND river descendants!
+            if board.len() == 3 {
+                let mut test_turns = Vec::new();
+                for c in 0..52u8 {
+                    if !board.contains(&c) {
+                        if rank(c) == rank(board[0]) && test_turns.len() < 1 {
+                            test_turns.push(c); // pairs the flop!
+                        }
+                    }
+                }
+                for c in 0..52u8 {
+                    if !board.contains(&c) && !test_turns.contains(&c) && rank(c) != rank(board[0]) && rank(c) != rank(board[1]) && rank(c) != rank(board[2]) {
+                        test_turns.push(c);
+                        break;
+                    }
+                }
+                for t in test_turns {
+                    let b4 = [board[0], board[1], board[2], t];
+                    let ref_t = build_turn_strength_table(&b4, false);
+                    for (ci, &hole) in combos.iter().enumerate() {
+                        if b4.contains(&hole[0]) || b4.contains(&hole[1]) {
+                            continue;
+                        }
+                        let got = cache.lookup(hole, &b4).unwrap();
+                        let want = ref_t.entries[ci];
+                        assert_eq!(got.w_any.to_bits(), want.w_any.to_bits(), "turn w_any on {bstr}+{t}");
+                        assert_eq!(got.wt_any.to_bits(), want.wt_any.to_bits(), "turn wt_any on {bstr}+{t}");
+                        assert_eq!(got.w_pair.to_bits(), want.w_pair.to_bits(), "turn w_pair on {bstr}+{t}");
+                        assert_eq!(got.wt_pair.to_bits(), want.wt_pair.to_bits(), "turn wt_pair on {bstr}+{t}");
+                        assert_eq!(got.pair_count, want.pair_count, "turn pair_count on {bstr}+{t}");
+                    }
+                    // Also check a river card that pairs the turn!
+                    let r = (0..52u8).find(|&c| !b4.contains(&c) && rank(c) == rank(t)).unwrap();
+                    let b5 = [board[0], board[1], board[2], t, r];
+                    let ref_r = build_river_strength_table(&b5);
+                    for (ci, &hole) in combos.iter().enumerate() {
+                        if b5.contains(&hole[0]) || b5.contains(&hole[1]) {
+                            continue;
+                        }
+                        let got = cache.lookup(hole, &b5).unwrap();
+                        let want = ref_r.entries[ci];
+                        assert_eq!(got.w_any.to_bits(), want.w_any.to_bits(), "river w_any on {bstr}+{t}+{r}");
+                        assert_eq!(got.wt_any.to_bits(), want.wt_any.to_bits(), "river wt_any on {bstr}+{t}+{r}");
+                        assert_eq!(got.w_pair.to_bits(), want.w_pair.to_bits(), "river w_pair on {bstr}+{t}+{r}");
+                        assert_eq!(got.wt_pair.to_bits(), want.wt_pair.to_bits(), "river wt_pair on {bstr}+{t}+{r}");
+                        assert_eq!(got.pair_count, want.pair_count, "river pair_count on {bstr}+{t}+{r}");
+                    }
+                }
+            }
+        }
     }
 }
